@@ -6,6 +6,21 @@ A live dashboard that answers three questions about Nifty options:
 2. **Which options are being BOUGHT?** (buyers in control)
 3. **Which options are being SOLD / written?** (sellers in control)
 
+## Layout
+
+Tuned for desktop screens (1366 px and wider), dark theme (`.streamlit/config.toml`):
+
+- Header with market open/closed badge, data source and expiry picker
+- KPI strip: spot, ATM, PCR (OI and volume), support/resistance, options-flow bias gauge
+- Cards: hottest option, most bought, most sold
+- **On BUY** and **On SELL** tables side by side
+- Tabs: Hottest 15, classic option chain (calls | strike | puts, ATM highlighted), order book by strike, all contracts
+- Pop-up alerts when the hottest contract changes or a new strong signal appears
+
+The scan covers **ATM ± 7 strikes** (15 strikes). Change `STRIKES_EACH_SIDE` in `app.py` to widen it.
+
+Screenshots are in `ui-screens/`.
+
 ## Run it (on your own computer)
 
 ```bash

@@ -117,3 +117,17 @@ def top(df: pd.DataFrame, side: str, n: int = 5) -> pd.DataFrame:
         sub = df[df["pressure"] < 0]
         key = -sub["pressure"] * sub["hot_score"]
     return sub.assign(_k=key).sort_values("_k", ascending=False).drop(columns="_k").head(n)
+
+
+def market_bias(df: pd.DataFrame) -> tuple[float, str]:
+    """Options-flow bias in -1..+1: buying in calls / selling in puts is bullish.
+    Each contract is weighted by its hot score."""
+    def net(sub: pd.DataFrame) -> float:
+        w = sub["hot_score"].sum()
+        return float((sub["pressure"] * sub["hot_score"]).sum() / w) if w else 0.0
+
+    bias = (net(df[df["type"] == "CE"]) - net(df[df["type"] == "PE"])) / 2
+    bias = max(-1.0, min(1.0, bias))
+    label = ("Strongly bullish" if bias >= 0.35 else "Bullish" if bias >= 0.1 else
+             "Strongly bearish" if bias <= -0.35 else "Bearish" if bias <= -0.1 else "Neutral")
+    return round(bias, 3), label

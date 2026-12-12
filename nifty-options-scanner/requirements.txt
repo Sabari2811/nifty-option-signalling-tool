@@ -1,0 +1,7 @@
+streamlit>=1.50
+pandas
+plotly
+requests
+matplotlib
+# Optional, only for the Zerodha Kite source:
+# kiteconnect

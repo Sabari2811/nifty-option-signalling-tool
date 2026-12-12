@@ -14,7 +14,7 @@ Tuned for desktop screens (1366 px and wider), dark theme (`.streamlit/config.to
 - KPI strip: spot, ATM, PCR (OI and volume), support/resistance, options-flow bias gauge
 - Cards: hottest option, most bought, most sold
 - **On BUY** and **On SELL** tables side by side
-- Tabs: ranked by heat, classic option chain (calls | strike | puts, ATM highlighted), order book by strike, all contracts
+- Tabs: ranked by heat, timing, option chain, order book by strike, all contracts
 - Pop-up alerts when the hottest contract changes or a new strong signal appears
 
 The scan covers **ATM + 7 in-the-money strikes for both calls and puts** (16 contracts): the ATM call and the 7 call strikes below it, plus the ATM put and the 7 put strikes above it. Rankings, cards and tables use these 16. PCR, support/resistance and the flow bias use both sides of the full ATM ± 7 chain. Change `STRIKES_EACH_SIDE` in `app.py` to widen it.
@@ -46,5 +46,24 @@ with `expiries()` and `fetch(expiry)` that returns the same DataFrame columns.
 - **Hot score (0–100)**: 40% volume, 25% size of OI change, 15% size of price move, 10% volume/OI, 10% order-book depth. Each contract is ranked against the rest of the chain.
 - **Buildup**: price↑OI↑ is long buildup (BUY), price↑OI↓ is short covering (BUY), price↓OI↑ is short buildup or writing (SELL), price↓OI↓ is long unwinding (SELL).
 - **Pressure (−1…+1)**: 60% buildup direction, weighted by the size of the OI change, plus 40% order-book imbalance `(buy qty − sell qty)/(buy qty + sell qty)`. A value of +0.25 or more means buyers are in control. A value of −0.25 or less means sellers are in control.
+
+## Timing: is it still moving, or already stretched?
+
+The day's buildup says who has been in control since the open. The **⏱️ Timing** tab, the extra card rows and the ⚠ column add three checks on whether a move is still going:
+
+- **Last N min** (5, 15 or 30, set in the sidebar): price and OI change against the snapshot taken about N minutes earlier. **Momentum** compares this with the day's move:
+  - *Building*: still moving the day's way
+  - *Flat*: under 1% move
+  - *Fading*: moving back against the day
+  - *Reversing*: moving back by 5% or more
+- **⚠ Extended**: the option is up or down 40% or more today, and either:
+  - the recent move has stalled, faded or reversed, or
+  - with no recent data, the move came from short covering or long unwinding (traders closing positions rather than opening new ones).
+- **IV and premium**: Black-Scholes implied volatility, compared with the same contract's IV at the previous close.
+  - **Rich**: +15% or more against the previous close.
+  - **Cheap**: −15% or less.
+  - IV is left blank for deep in-the-money contracts whose time value is under ₹15, because their IV isn't reliable.
+
+History builds up in the browser session while the market is open and auto-refresh is on. It needs at least half the window before the recent columns show anything. When the market is closed, only the IV checks and the buildup-based ⚠ flag work. INDmoney and Kite supply the index's previous close, which IV vs previous close needs. NSE doesn't, so that column is blank with NSE.
 
 This is an analysis tool, not trading advice.

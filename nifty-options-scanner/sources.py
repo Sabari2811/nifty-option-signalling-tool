@@ -158,7 +158,9 @@ class KiteSource:
         expiry = expiry if expiry in exps else exps[0]
         exp_date = dt.datetime.strptime(expiry, "%d-%b-%Y").date()
 
-        spot = self.kite.ltp(["NSE:NIFTY 50"])["NSE:NIFTY 50"]["last_price"]
+        idx = self.kite.quote(["NSE:NIFTY 50"])["NSE:NIFTY 50"]
+        spot = idx["last_price"]
+        spot_prev = (idx.get("ohlc") or {}).get("close") or None
         ins = self._nifty_options()
         ins = ins[ins["expiry"] == exp_date]
         strikes = sorted(ins["strike"].unique())
@@ -196,7 +198,7 @@ class KiteSource:
                 "bid_qty": bid.get("quantity", 0), "ask_qty": ask.get("quantity", 0),
             })
         df = pd.DataFrame(rows, columns=COLUMNS)
-        meta = {"spot": spot, "expiries": exps, "expiry": expiry, "source": "Zerodha Kite",
+        meta = {"spot": spot, "spot_prev": spot_prev, "expiries": exps, "expiry": expiry, "source": "Zerodha Kite",
                 "timestamp": dt.datetime.now().strftime("%d-%b-%Y %H:%M:%S")}
         return df, meta
 
@@ -245,7 +247,8 @@ class DemoSource:
                     "bid_qty": int(rng.uniform(75, 4000)), "ask_qty": int(rng.uniform(75, 4000)),
                 })
         df = pd.DataFrame(rows, columns=COLUMNS)
-        meta = {"spot": round(self.spot, 2), "expiries": exps, "expiry": expiry, "source": "Demo",
+        meta = {"spot": round(self.spot, 2), "spot_prev": round(self.spot / 1.006, 2), "expiries": exps,
+                "expiry": expiry, "source": "Demo",
                 "timestamp": dt.datetime.now().strftime("%d-%b-%Y %H:%M:%S")}
         return df, meta
 
@@ -379,10 +382,11 @@ class IndMoneySource:
         expiry = expiry if expiry in exps else exps[0]
         chain = self._opts[self._opts["exp"] == dt.datetime.strptime(expiry, "%d-%b-%Y").date()]
 
-        spot = None
+        spot = spot_prev = None
         if self._spot_code:
             q = self._quotes([self._spot_code]).get(self._spot_code, {})
             spot = self._num(q.get("live_price", q.get("ltp"))) or None
+            spot_prev = self._num(q.get("prev_close")) or None
 
         strikes = sorted(chain["strike"].unique())
         if spot is None:  # fallback: middle of the chain, refined after quotes arrive
@@ -436,6 +440,6 @@ class IndMoneySource:
                 k = (p["CE"] - p["PE"]).abs().idxmin()
                 spot = round(k + p.loc[k, "CE"] - p.loc[k, "PE"], 2)
 
-        meta = {"spot": spot, "expiries": exps, "expiry": expiry, "source": "INDmoney",
+        meta = {"spot": spot, "spot_prev": spot_prev, "expiries": exps, "expiry": expiry, "source": "INDmoney",
                 "timestamp": dt.datetime.now().strftime("%d-%b-%Y %H:%M:%S")}
         return df, meta

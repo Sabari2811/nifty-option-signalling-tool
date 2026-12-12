@@ -13,6 +13,7 @@ import streamlit as st
 
 from analytics import analyze, market_bias, summary, top
 from sources import DemoSource, IndMoneySource, KiteSource, NSESource
+from timing import History, enrich, market_open
 
 st.set_page_config(page_title="Nifty Options Hot-Scanner", page_icon="🔥", layout="wide",
                    initial_sidebar_state="expanded")
@@ -47,6 +48,7 @@ st.markdown(f"""
   .card .row:last-of-type {{ border-bottom:none; }}
   .card .row span:first-child {{ color:{MUTED}; }}
   .card .sig {{ margin-top:8px; font-weight:800; font-size:0.92rem; }}
+  .card .ext {{ margin-top:6px; color:{ORANGE}; font-size:0.82rem; font-weight:600; }}
   .section {{ font-size:1.05rem; font-weight:700; margin:14px 0 6px; }}
   .hint {{ color:{MUTED}; font-size:0.8rem; margin:-4px 0 6px; }}
   .biasbar {{ height:8px; border-radius:6px; background:linear-gradient(90deg,{RED},#444 50%,{GREEN});
@@ -80,6 +82,10 @@ with st.sidebar:
                                format_func=lambda s: "Off" if s == 0 else f"{s}s")
     alerts_on = st.toggle("Pop-up alerts", value=True,
                           help="Notify when the hottest contract changes or a new strong signal appears.")
+    window = st.select_slider("Recent window", options=[5, 15, 30], value=15,
+                              format_func=lambda m: f"{m} min",
+                              help="Compare prices with this many minutes ago. Needs auto-refresh on "
+                                   "during market hours; history starts when you open the page.")
     st.caption("NSE refreshes its chain about every 3 min; INDmoney and Kite are real-time.")
 
 
@@ -102,6 +108,7 @@ def get_source():
         st.session_state.src_key = key
         st.session_state.pop("expiries", None)
         st.session_state.pop("seen_signals", None)
+        st.session_state.pop("history", None)
         st.session_state.pop("last_hot", None)
     return st.session_state.src
 
@@ -121,6 +128,29 @@ def kpi(col, label, value, sub="", color=None):
                  f"<div class='sub'>{sub or '&nbsp;'}</div></div>", unsafe_allow_html=True)
 
 
+MOMENTUM_COLORS = {"Building": GREEN, "Fading": ORANGE, "Reversing": RED, "Flat": MUTED}
+PREMIUM_COLORS = {"Rich": RED, "Cheap": GREEN, "Normal": MUTED}
+
+
+def _momentum_txt(row) -> str:
+    m = row.get("momentum", "—")
+    if m == "—" or pd.isna(row.get("recent_pchg")):
+        return "—"
+    return f"<span style='color:{MOMENTUM_COLORS.get(m, MUTED)}'>{m} ({row['recent_pchg']:+.1f}%)</span>"
+
+
+def _iv_txt(row) -> str:
+    iv = row.get("iv")
+    if iv is None or pd.isna(iv):
+        return "—"
+    txt = f"{iv:.1f}%"
+    if pd.notna(row.get("iv_chg")):
+        prem = row["premium"]
+        txt += (f" ({row['iv_chg']:+.1f}% vs prev close) · "
+                f"<span style='color:{PREMIUM_COLORS.get(prem, MUTED)}'><b>{prem}</b></span>")
+    return txt
+
+
 def card(col, tag, row, accent):
     if row is None:
         col.markdown(f"<div class='card' style='--accent:{accent}'><div class='tag'>{tag}</div>"
@@ -138,14 +168,18 @@ def card(col, tag, row, accent):
         f"<div class='row'><span>OI change</span><span>{row['oi_chg']:+,.0f} lots</span></div>"
         f"<div class='row'><span>Buildup</span><span>{row['buildup']}</span></div>"
         f"<div class='row'><span>Book buy / sell</span><span>{bs}</span></div>"
+        f"<div class='row'><span>Last {window} min</span><span>{_momentum_txt(row)}</span></div>"
+        f"<div class='row'><span>IV</span><span>{_iv_txt(row)}</span></div>"
         f"<div class='sig' style='color:{SIGNAL_COLORS[row['signal']]}'>"
-        f"{row['signal']} &nbsp;·&nbsp; 🔥 {row['hot_score']:.0f}</div></div>",
+        f"{row['signal']} &nbsp;·&nbsp; 🔥 {row['hot_score']:.0f}</div>"
+        + (f"<div class='ext'>⚠ Extended: {row['extended_reason']}</div>" if row.get("extended") else "")
+        + "</div>",
         unsafe_allow_html=True)
 
 
 # Compact column set: fits a half-width panel on a 1366 px screen
 COMPACT = {"short": "Option", "hot_score": "🔥", "buildup": "Buildup", "ltp": "LTP ₹",
-           "pchg": "Chg %", "oi_chg": "OI chg", "buy_sell_ratio": "Buy/Sell"}
+           "pchg": "Chg %", "oi_chg": "OI chg", "buy_sell_ratio": "Buy/Sell", "flag": "⚠"}
 WIDE = {"contract": "Contract", "hot_score": "🔥 Hot", "signal": "Signal", "buildup": "Buildup",
         "ltp": "LTP ₹", "pchg": "Chg %", "volume": "Vol (lots)", "oi": "OI (lots)",
         "oi_chg": "OI chg (lots)", "vol_oi": "Vol/OI", "buy_qty": "Book buy (qty)",
@@ -156,7 +190,8 @@ FMT = {"LTP ₹": "{:,.2f}", "Chg %": "{:+.1f}", "Vol (lots)": "{:,.0f}", "OI (l
 
 
 def table(df: pd.DataFrame, cols: dict, height: int | None = None):
-    df = df.assign(short=df["strike"].astype(int).astype(str) + " " + df["type"])
+    df = df.assign(short=df["strike"].astype(int).astype(str) + " " + df["type"],
+                   flag=df["extended"].map({True: "⚠", False: ""}) if "extended" in df else "")
     t = df[list(cols)].rename(columns=cols).copy()
     if "Signal" in t:
         t["Signal"] = t["Signal"].map(SIGNAL_SHORT)
@@ -173,7 +208,9 @@ def table(df: pd.DataFrame, cols: dict, height: int | None = None):
                  column_config={"Contract": st.column_config.TextColumn(pinned=True),
                                 "Option": st.column_config.TextColumn(pinned=True, width=80),
                                 "🔥": st.column_config.NumberColumn(width=40),
-                                "Buildup": st.column_config.TextColumn(width=110)},
+                                "Buildup": st.column_config.TextColumn(width=110),
+                                "⚠": st.column_config.TextColumn(width=30, help="Extended: big move "
+                                                                 "today that is losing steam")},
                  **({"height": height} if height else {}))
 
 
@@ -205,6 +242,51 @@ def option_chain(df: pd.DataFrame, atm: float):
             st.dataframe(sty, hide_index=True, width="stretch", height=35 * (len(t) + 1) + 3,
                          column_config={c: st.column_config.TextColumn(alignment="right")
                                         for c in ("LTP ₹", "Chg %", "OI chg")})
+
+
+def timing_table(df: pd.DataFrame, info: dict, live: bool):
+    """Is the move still happening, is it stretched, are premiums expensive?"""
+    w = info["window"]
+    if not live:
+        note = (f"Market closed: the last-{w}-min columns need live data. "
+                "IV is valued at the last close; the extended flag uses today's buildup.")
+    elif not info["recent"]:
+        note = (f"Collecting history: {info['history_min']:.0f} of {w} min so far "
+                "(keep auto-refresh on). Until then the extended flag uses today's buildup.")
+    else:
+        note = f"Comparing with prices from {info['age']:.0f} min ago."
+    st.markdown(f"<div class='hint'>{note} IV vs prev close: ≥ +15% Rich, ≤ −15% Cheap. "
+                "IV is blank when the option is nearly all intrinsic value (under ₹15 time value).</div>",
+                unsafe_allow_html=True)
+
+    def f(v, fmt):
+        return "" if v is None or pd.isna(v) else fmt.format(v)
+
+    t = pd.DataFrame({
+        "Option": df["strike"].astype(int).astype(str) + " " + df["type"],
+        "Signal": df["signal"].map(SIGNAL_SHORT),
+        "Day chg %": df["pchg"].map(lambda v: f(v, "{:+.1f}")),
+        f"Last {w}m %": df["recent_pchg"].map(lambda v: f(v, "{:+.1f}")),
+        f"Last {w}m OI": df["recent_oi"].map(lambda v: f(v, "{:+,.0f}")),
+        "Momentum": df["momentum"],
+        "IV %": df["iv"].map(lambda v: f(v, "{:.1f}")),
+        "IV vs prev %": df["iv_chg"].map(lambda v: f(v, "{:+.1f}")),
+        "Premium": df["premium"],
+        "Extended": df["extended_reason"].map(lambda r: f"⚠ {r}" if r else ""),
+    })
+    sign = lambda v: f"color:{GREEN if v.startswith('+') else RED if v.startswith('-') else MUTED}"
+    inv = {v: SIGNAL_COLORS[k] for k, v in SIGNAL_SHORT.items()}
+    sty = (t.style
+           .map(sign, subset=["Day chg %", f"Last {w}m %", f"Last {w}m OI"])
+           .map(lambda v: f"color:{inv.get(v, MUTED)};font-weight:700", subset=["Signal"])
+           .map(lambda v: f"color:{MOMENTUM_COLORS.get(v, MUTED)};font-weight:600", subset=["Momentum"])
+           .map(lambda v: f"color:{PREMIUM_COLORS.get(v, MUTED)};font-weight:700", subset=["Premium"])
+           .map(lambda v: f"color:{ORANGE}", subset=["Extended"]))
+    right = ("Day chg %", f"Last {w}m %", f"Last {w}m OI", "IV %", "IV vs prev %")
+    st.dataframe(sty, hide_index=True, width="stretch", height=35 * (len(t) + 1) + 3,
+                 column_config={**{c: st.column_config.TextColumn(alignment="right") for c in right},
+                                "Option": st.column_config.TextColumn(pinned=True),
+                                "Extended": st.column_config.TextColumn(width="large")})
 
 
 def strike_chart(df: pd.DataFrame, typ: str, title: str, atm: float):
@@ -278,6 +360,11 @@ def dashboard():
     if df.empty:
         st.warning("No contracts match the filters (market may be closed or data is empty).")
         return
+    live = market_open()
+    history = st.session_state.setdefault("history", History())
+    if live:
+        history.add(df)
+    df, tinfo = enrich(df, meta, history, window, live)
     s, atm = summary(full), df["atm"].iloc[0]
     bias, bias_label = market_bias(full)
     if alerts_on:
@@ -324,20 +411,23 @@ def dashboard():
 
     # --- Deeper views ----------------------------------------------------------
     st.markdown("<div class='section'>Explore</div>", unsafe_allow_html=True)
-    tabs = st.tabs(["🔥 Ranked by heat", "⛓️ Option chain", "📊 Order book by strike", "📋 All contracts"])
+    tabs = st.tabs(["🔥 Ranked by heat", "⏱️ Timing", "⛓️ Option chain", "📊 Order book by strike",
+                    "📋 All contracts"])
     with tabs[0]:
         table(df, WIDE, height=35 * (len(df) + 1) + 3)
     with tabs[1]:
+        timing_table(df, tinfo, live)
+    with tabs[2]:
         st.markdown("<div class='hint'>Highlighted row = ATM · OI chg in lots · ▲ buyers in control · "
                     "▼ sellers in control</div>", unsafe_allow_html=True)
         option_chain(df, atm)
-    with tabs[2]:
+    with tabs[3]:
         a, b = st.columns(2, gap="medium")
         with a:
             strike_chart(df, "CE", "Calls", atm)
         with b:
             strike_chart(df, "PE", "Puts", atm)
-    with tabs[3]:
+    with tabs[4]:
         table(df.sort_values(["strike", "type"]), WIDE, height=620)
 
 
@@ -360,6 +450,16 @@ with st.expander("ℹ️ How the signals are calculated"):
 
 **Options flow bias** compares calls with puts: buyers in calls and sellers in puts is bullish; the reverse is bearish.
 Each contract counts in proportion to its hot score.
+
+**⏱️ Timing** answers "is it too late?":
+- **Last N min**: price and OI change versus N minutes ago (snapshots taken on each refresh while the page is open
+  during market hours). Momentum: *Building* (still moving with the day), *Flat* (under 1%), *Fading* (moving
+  against the day), *Reversing* (5% or more against the day).
+- **IV**: implied volatility from Black-Scholes (risk-free 6.5%, no dividends), compared with the IV at the
+  previous close. ≥ +15% = **Rich** (premiums got expensive), ≤ −15% = **Cheap**. Skipped for deep ITM options
+  with under ₹15 of time value, where IV is unreliable.
+- **⚠ Extended**: moved 40% or more today and either stalled/fading/reversing in the recent window, or (with no
+  recent data) the move came from short covering or long unwinding, i.e. traders exiting, which tends to fade.
 
 This is a scanner, not trading advice. Order-book quantities can be spoofed and NSE data is delayed.
 """)

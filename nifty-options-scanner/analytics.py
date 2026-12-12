@@ -34,7 +34,7 @@ BUILDUP_SIDE = {
 
 
 def analyze(df: pd.DataFrame, spot: float, strikes_each_side: int = 15,
-            min_volume: int = 0) -> pd.DataFrame:
+            min_volume: int = 0, itm_only: bool = False) -> pd.DataFrame:
     """Add derived columns and return the rows near ATM, sorted by hotness."""
     if df.empty:
         return df
@@ -49,6 +49,8 @@ def analyze(df: pd.DataFrame, spot: float, strikes_each_side: int = 15,
     df["atm"] = atm
     df["dist"] = ((df["strike"] - atm) / STRIKE_STEP).round().astype(int)
     df = df[df["dist"].abs() <= strikes_each_side]
+    if itm_only:  # ATM + in-the-money only: calls at/below ATM, puts at/above ATM
+        df = df[((df["type"] == "CE") & (df["dist"] <= 0)) | ((df["type"] == "PE") & (df["dist"] >= 0))]
     df = df[df["volume"] >= min_volume]
     df = df[df["ltp"] > 0]
     if df.empty:

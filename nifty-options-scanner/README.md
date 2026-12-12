@@ -14,10 +14,10 @@ Tuned for desktop screens (1366 px and wider), dark theme (`.streamlit/config.to
 - KPI strip: spot, ATM, PCR (OI and volume), support/resistance, options-flow bias gauge
 - Cards: hottest option, most bought, most sold
 - **On BUY** and **On SELL** tables side by side
-- Tabs: Hottest 15, classic option chain (calls | strike | puts, ATM highlighted), order book by strike, all contracts
+- Tabs: ranked by heat, classic option chain (calls | strike | puts, ATM highlighted), order book by strike, all contracts
 - Pop-up alerts when the hottest contract changes or a new strong signal appears
 
-The scan covers **ATM ± 7 strikes** (15 strikes). Change `STRIKES_EACH_SIDE` in `app.py` to widen it.
+The scan covers **ATM + 7 in-the-money strikes for both calls and puts** (16 contracts): the ATM call and the 7 call strikes below it, plus the ATM put and the 7 put strikes above it. Rankings, cards and tables use these 16. PCR, support/resistance and the flow bias use both sides of the full ATM ± 7 chain. Change `STRIKES_EACH_SIDE` in `app.py` to widen it.
 
 Screenshots are in `ui-screens/`.
 

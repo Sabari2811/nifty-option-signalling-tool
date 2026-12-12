@@ -18,7 +18,7 @@ st.set_page_config(page_title="Nifty Options Hot-Scanner", page_icon="🔥", lay
                    initial_sidebar_state="expanded")
 
 # ----------------------------------------------------------------------------- design tokens
-STRIKES_EACH_SIDE = 7  # strikes above and below ATM (ATM itself is always included)
+STRIKES_EACH_SIDE = 7  # ITM strikes per side: 7 ITM calls (below ATM) + 7 ITM puts (above ATM), plus ATM CE & PE
 GREEN, RED, ORANGE, MUTED = "#22c55e", "#ef4444", "#f97316", "#8b949e"
 SURFACE, BORDER = "#161b22", "#30363d"
 SIGNAL_COLORS = {"BUYERS IN CONTROL": GREEN, "SELLERS IN CONTROL": RED, "MIXED": MUTED}
@@ -72,7 +72,9 @@ with st.sidebar:
                                      type="password", help="Generate at indstocks.com/app/api-trading")
 
     st.markdown("### 🎚️ Filters")
-    st.caption(f"Showing ATM ± {STRIKES_EACH_SIDE} strikes ({2 * STRIKES_EACH_SIDE + 1} strikes)")
+    st.caption(f"Scanning ATM + {STRIKES_EACH_SIDE} ITM strikes for both calls and puts "
+               f"({2 * (STRIKES_EACH_SIDE + 1)} contracts). PCR, support/resistance and bias use "
+               f"the full ATM ± {STRIKES_EACH_SIDE} chain.")
     min_volume = st.number_input("Min volume (lots)", 0, value=0, step=1000)
     refresh = st.select_slider("Auto-refresh", options=[0, 15, 30, 60, 120, 300], value=60,
                                format_func=lambda s: "Off" if s == 0 else f"{s}s")
@@ -190,27 +192,38 @@ def option_chain(df: pd.DataFrame, atm: float):
     chain = chain.sort_values("Strike")
     sig_cols = ["CE Sig", "PE Sig"]
     for c in sig_cols:
-        chain[c] = chain[c].map(lambda v: {"BUYERS IN CONTROL": "▲", "SELLERS IN CONTROL": "▼"}.get(v, "•"))
+        chain[c] = chain[c].map(lambda v: "" if pd.isna(v) else
+                                {"BUYERS IN CONTROL": "▲", "SELLERS IN CONTROL": "▼"}.get(v, "•"))
     fmt = {}
     for side in ("CE", "PE"):
         fmt.update({f"{side} OI chg": "{:+,.0f}", f"{side} Vol": "{:,.0f}", f"{side} B/S": "{:.2f}",
                     f"{side} Chg %": "{:+.1f}", f"{side} LTP": "{:,.2f}"})
     fmt["Strike"] = "{:,.0f}"
 
-    def row_style(r):
-        base = [""] * len(r)
-        if r["Strike"] == atm:
-            base = [f"background-color:rgba(249,115,22,0.18)"] * len(r)
-        return base
+    # Format to text ourselves: Streamlit shows NaN as "None" and ignores na_rep.
+    disp = chain.copy()
+    for col, f in fmt.items():
+        disp[col] = chain[col].map(lambda v, f=f: "" if pd.isna(v) else f.format(v))
+    atm_txt = f"{atm:,.0f}"
 
-    sty = (chain.style.format(fmt, na_rep="—").apply(row_style, axis=1)
+    def row_style(r):
+        hl = "background-color:rgba(249,115,22,0.18)" if r["Strike"] == atm_txt else ""
+        return [hl] * len(r)
+
+    def sign_color(v):
+        return f"color:{GREEN if v.startswith('+') else RED if v.startswith('-') else MUTED}"
+
+    sty = (disp.style.apply(row_style, axis=1)
            .map(lambda v: f"color:{GREEN if v == '▲' else RED if v == '▼' else MUTED};font-weight:800",
                 subset=sig_cols)
-           .map(lambda v: "font-weight:800", subset=["Strike"]))
-    for side in ("CE", "PE"):
-        sty = sty.map(lambda v: f"color:{GREEN if v > 0 else RED if v < 0 else MUTED}",
-                      subset=[f"{side} OI chg", f"{side} Chg %"])
-    st.dataframe(sty, hide_index=True, width="stretch", height=35 * (len(chain) + 1) + 3)
+           .map(lambda v: "font-weight:800", subset=["Strike"])
+           .map(sign_color, subset=[f"{sd} {c}" for sd in ("CE", "PE") for c in ("OI chg", "Chg %")]))
+    chain = disp
+    align = {c: st.column_config.TextColumn(alignment="right") for c in chain.columns
+             if c not in sig_cols and c != "Strike"}
+    align.update({c: st.column_config.TextColumn(alignment="center") for c in sig_cols + ["Strike"]})
+    st.dataframe(sty, hide_index=True, width="stretch", height=35 * (len(chain) + 1) + 3,
+                 column_config=align)
 
 
 def strike_chart(df: pd.DataFrame, typ: str, title: str, atm: float):
@@ -279,12 +292,13 @@ def dashboard():
     except Exception as e:  # noqa: BLE001
         st.error(f"Fetch failed: {e}")
         return
-    df = analyze(raw, meta["spot"], STRIKES_EACH_SIDE, min_volume)
+    full = analyze(raw, meta["spot"], STRIKES_EACH_SIDE)  # both sides, for market-wide KPIs
+    df = analyze(raw, meta["spot"], STRIKES_EACH_SIDE, min_volume, itm_only=True)
     if df.empty:
         st.warning("No contracts match the filters (market may be closed or data is empty).")
         return
-    s, atm = summary(df), df["atm"].iloc[0]
-    bias, bias_label = market_bias(df)
+    s, atm = summary(full), df["atm"].iloc[0]
+    bias, bias_label = market_bias(full)
     if alerts_on:
         send_alerts(df)
 
@@ -329,11 +343,11 @@ def dashboard():
 
     # --- Deeper views ----------------------------------------------------------
     st.markdown("<div class='section'>Explore</div>", unsafe_allow_html=True)
-    tabs = st.tabs(["🔥 Hottest 15", "⛓️ Option chain", "📊 Order book by strike", "📋 All contracts"])
+    tabs = st.tabs(["🔥 Ranked by heat", "⛓️ Option chain", "📊 Order book by strike", "📋 All contracts"])
     with tabs[0]:
-        table(df.head(15), WIDE, height=35 * (min(len(df), 15) + 1) + 3)
+        table(df, WIDE, height=35 * (len(df) + 1) + 3)
     with tabs[1]:
-        st.markdown("<div class='hint'>▲ buyers in control · ▼ sellers in control · "
+        st.markdown("<div class='hint'>ITM calls below ATM, ITM puts above · ▲ buyers in control · ▼ sellers in control · "
                     "highlighted row = ATM · Vol and OI chg in lots, B/S = pending buy ÷ sell qty</div>",
                     unsafe_allow_html=True)
         option_chain(df, atm)

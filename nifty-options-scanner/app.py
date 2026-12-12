@@ -178,52 +178,33 @@ def table(df: pd.DataFrame, cols: dict, height: int | None = None):
 
 
 def option_chain(df: pd.DataFrame, atm: float):
-    """Classic chain: calls | strike | puts, ATM row highlighted."""
-    fields = {"oi_chg": "OI chg", "volume": "Vol", "buy_sell_ratio": "B/S", "pchg": "Chg %",
-              "ltp": "LTP", "signal": "Sig"}
-    ce = df[df["type"] == "CE"].set_index("strike")[list(fields)].rename(columns=fields)
-    pe = df[df["type"] == "PE"].set_index("strike")[list(fields)].rename(columns=fields)
-    ce.columns = [f"CE {c}" for c in ce.columns]
-    pe = pe[list(reversed(pe.columns))]
-    pe.columns = [f"PE {c}" for c in pe.columns]
-    chain = ce.join(pe, how="outer").reset_index().rename(columns={"strike": "Strike"})
-    chain = chain[[c for c in chain.columns if c.startswith("CE")] + ["Strike"]
-                  + [c for c in chain.columns if c.startswith("PE")]]
-    chain = chain.sort_values("Strike")
-    sig_cols = ["CE Sig", "PE Sig"]
-    for c in sig_cols:
-        chain[c] = chain[c].map(lambda v: "" if pd.isna(v) else
-                                {"BUYERS IN CONTROL": "▲", "SELLERS IN CONTROL": "▼"}.get(v, "•"))
-    fmt = {}
-    for side in ("CE", "PE"):
-        fmt.update({f"{side} OI chg": "{:+,.0f}", f"{side} Vol": "{:,.0f}", f"{side} B/S": "{:.2f}",
-                    f"{side} Chg %": "{:+.1f}", f"{side} LTP": "{:,.2f}"})
-    fmt["Strike"] = "{:,.0f}"
-
-    # Format to text ourselves: Streamlit shows NaN as "None" and ignores na_rep.
-    disp = chain.copy()
-    for col, f in fmt.items():
-        disp[col] = chain[col].map(lambda v, f=f: "" if pd.isna(v) else f.format(v))
-    atm_txt = f"{atm:,.0f}"
-
-    def row_style(r):
-        hl = "background-color:rgba(249,115,22,0.18)" if r["Strike"] == atm_txt else ""
-        return [hl] * len(r)
-
-    def sign_color(v):
-        return f"color:{GREEN if v.startswith('+') else RED if v.startswith('-') else MUTED}"
-
-    sty = (disp.style.apply(row_style, axis=1)
-           .map(lambda v: f"color:{GREEN if v == '▲' else RED if v == '▼' else MUTED};font-weight:800",
-                subset=sig_cols)
-           .map(lambda v: "font-weight:800", subset=["Strike"])
-           .map(sign_color, subset=[f"{sd} {c}" for sd in ("CE", "PE") for c in ("OI chg", "Chg %")]))
-    chain = disp
-    align = {c: st.column_config.TextColumn(alignment="right") for c in chain.columns
-             if c not in sig_cols and c != "Strike"}
-    align.update({c: st.column_config.TextColumn(alignment="center") for c in sig_cols + ["Strike"]})
-    st.dataframe(sty, hide_index=True, width="stretch", height=35 * (len(chain) + 1) + 3,
-                 column_config=align)
+    """Simple chain: ITM calls | ITM puts, each read top-down from ATM to deepest ITM."""
+    arrow = {"BUYERS IN CONTROL": "▲", "SELLERS IN CONTROL": "▼"}
+    left, right = st.columns(2, gap="medium")
+    for col, typ, title, asc in ((left, "CE", "Calls", False), (right, "PE", "Puts", True)):
+        d = df[df["type"] == typ].sort_values("strike", ascending=asc)
+        t = pd.DataFrame({
+            "Strike": d["strike"].map(lambda v: f"{v:,.0f}"),
+            "LTP ₹": d["ltp"].map(lambda v: f"{v:,.2f}"),
+            "Chg %": d["pchg"].map(lambda v: f"{v:+.1f}"),
+            "OI chg": d["oi_chg"].map(lambda v: f"{v:+,.0f}"),
+            "Signal": [f"{arrow.get(sg, '•')} {b}" for sg, b in zip(d["signal"], d["buildup"])],
+        })
+        atm_txt = f"{atm:,.0f}"
+        sty = (t.style
+               .apply(lambda r: ["background-color:rgba(249,115,22,0.18)" if r["Strike"] == atm_txt else ""]
+                      * len(r), axis=1)
+               .map(lambda v: "font-weight:800", subset=["Strike"])
+               .map(lambda v: f"color:{GREEN if v.startswith('+') else RED if v.startswith('-') else MUTED}",
+                    subset=["Chg %", "OI chg"])
+               .map(lambda v: f"color:{GREEN if v.startswith('▲') else RED if v.startswith('▼') else MUTED};"
+                              "font-weight:700", subset=["Signal"]))
+        with col:
+            st.markdown(f"<div class='section' style='margin-top:4px'>{title} · ATM → deep ITM</div>",
+                        unsafe_allow_html=True)
+            st.dataframe(sty, hide_index=True, width="stretch", height=35 * (len(t) + 1) + 3,
+                         column_config={c: st.column_config.TextColumn(alignment="right")
+                                        for c in ("LTP ₹", "Chg %", "OI chg")})
 
 
 def strike_chart(df: pd.DataFrame, typ: str, title: str, atm: float):
@@ -347,9 +328,8 @@ def dashboard():
     with tabs[0]:
         table(df, WIDE, height=35 * (len(df) + 1) + 3)
     with tabs[1]:
-        st.markdown("<div class='hint'>ITM calls below ATM, ITM puts above · ▲ buyers in control · ▼ sellers in control · "
-                    "highlighted row = ATM · Vol and OI chg in lots, B/S = pending buy ÷ sell qty</div>",
-                    unsafe_allow_html=True)
+        st.markdown("<div class='hint'>Highlighted row = ATM · OI chg in lots · ▲ buyers in control · "
+                    "▼ sellers in control</div>", unsafe_allow_html=True)
         option_chain(df, atm)
     with tabs[2]:
         a, b = st.columns(2, gap="medium")

@@ -12,6 +12,7 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from analytics import analyze, market_bias, summary, top
+from decision import final_call
 from sources import DemoSource, IndMoneySource, KiteSource, NSESource
 from timing import History, enrich, market_open
 
@@ -49,6 +50,18 @@ st.markdown(f"""
   .card .row span:first-child {{ color:{MUTED}; }}
   .card .sig {{ margin-top:8px; font-weight:800; font-size:0.92rem; }}
   .card .ext {{ margin-top:6px; color:{ORANGE}; font-size:0.82rem; font-weight:600; }}
+  .final {{ background:{SURFACE}; border:1px solid {BORDER}; border-left:5px solid var(--accent);
+            border-radius:12px; padding:14px 18px; height:100%; }}
+  .final .tag {{ color:{MUTED}; font-size:0.74rem; text-transform:uppercase; letter-spacing:0.05em; }}
+  .final .verdict {{ font-size:1.9rem; font-weight:900; color:var(--accent); margin:2px 0; }}
+  .final .price {{ font-size:0.95rem; margin-bottom:6px; }}
+  .final .conf {{ display:inline-block; padding:2px 10px; border-radius:999px; font-size:0.75rem;
+                  font-weight:800; border:1px solid var(--accent); color:var(--accent); margin-left:8px;
+                  vertical-align:middle; }}
+  .final ul {{ list-style:none; padding:0; margin:6px 0 4px; font-size:0.86rem; }}
+  .final li {{ padding:1px 0; }}
+  .final .inval {{ color:{MUTED}; font-size:0.82rem; margin-top:4px; }}
+  .final .skip {{ color:{MUTED}; font-size:0.78rem; margin-top:4px; }}
   .section {{ font-size:1.05rem; font-weight:700; margin:14px 0 6px; }}
   .hint {{ color:{MUTED}; font-size:0.8rem; margin:-4px 0 6px; }}
   .biasbar {{ height:8px; border-radius:6px; background:linear-gradient(90deg,{RED},#444 50%,{GREEN});
@@ -174,6 +187,34 @@ def card(col, tag, row, accent):
         f"{row['signal']} &nbsp;·&nbsp; 🔥 {row['hot_score']:.0f}</div>"
         + (f"<div class='ext'>⚠ Extended: {row['extended_reason']}</div>" if row.get("extended") else "")
         + "</div>",
+        unsafe_allow_html=True)
+
+
+def final_box(col, side: dict, action: str, live: bool):
+    """One half of the Final call panel."""
+    title = "🟢 Buy (option buyer)" if action == "BUY" else "🔴 Sell / write (option seller)"
+    if side["verdict"] in ("WAIT", "NO TRADE"):
+        blocked = side.get("blocked") or []
+        skip = "".join(f"<div class='skip'>✗ {c}: {why}</div>" for c, why in blocked[:4])
+        col.markdown(f"<div class='final' style='--accent:{MUTED}'><div class='tag'>{title}</div>"
+                     f"<div class='verdict'>{side['verdict']}</div>"
+                     f"<div class='price'>{side['reason']}</div>{skip}</div>", unsafe_allow_html=True)
+        return
+    accent = GREEN if action == "BUY" else RED
+    icon = {True: f"<span style='color:{GREEN}'>✓</span>", False: f"<span style='color:{ORANGE}'>✗</span>",
+            None: f"<span style='color:{MUTED}'>–</span>"}
+    checks = "".join(f"<li>{icon[ok]} {txt}</li>" for ok, txt in side["checks"])
+    skip = ("<div class='skip'>Skipped: " + "; ".join(f"{c} ({why.split(':')[0]})" for c, why in side["blocked"][:4])
+            + "</div>") if side["blocked"] else ""
+    ltp_lbl = "LTP" if live else "Last close"
+    col.markdown(
+        f"<div class='final' style='--accent:{accent}'><div class='tag'>{title}</div>"
+        f"<div class='verdict'>{action} NIFTY {side['strike']:,.0f} {side['type']}"
+        f"<span class='conf'>{side['confidence']} confidence</span></div>"
+        f"<div class='price'>{ltp_lbl} <b>₹{side['ltp']:,.2f}</b> · strike {side['strike']:,.0f} · "
+        f"{'call' if side['type'] == 'CE' else 'put'}</div>"
+        f"<ul>{checks}</ul>"
+        f"<div class='inval'>View is wrong if {side['invalidation']}.</div>{skip}</div>",
         unsafe_allow_html=True)
 
 
@@ -390,6 +431,17 @@ def dashboard():
 
     # --- Hero cards ----------------------------------------------------------
     buys, sells = top(df, "BUY", 10), top(df, "SELL", 10)
+    fc = final_call(df, bias, bias_label, s, tinfo, meta.get("spot"))
+    dir_c = {"BULLISH": GREEN, "BEARISH": RED}.get(fc["direction"], MUTED)
+    st.markdown(f"<div class='section'>🎯 Final call · <span style='color:{dir_c}'>{fc['direction']}</span></div>"
+                "<div class='hint'>One strike to buy and one to write, from flow bias, buyers/sellers in control, "
+                "fresh buildup and the timing checks. Strikes that are extended, fading or badly priced are skipped."
+                + ("" if live else " <b>Market closed: based on the last close. Re-check after the open.</b>")
+                + "</div>", unsafe_allow_html=True)
+    f1, f2 = st.columns(2, gap="medium")
+    final_box(f1, fc["buy"], "BUY", live)
+    final_box(f2, fc["sell"], "SELL", live)
+
     st.markdown("<div class='section'>Right now</div>", unsafe_allow_html=True)
     c = st.columns(3)
     card(c[0], "🔥 Hottest option", df.iloc[0], ORANGE)
@@ -460,6 +512,19 @@ Each contract counts in proportion to its hot score.
   with under ₹15 of time value, where IV is unreliable.
 - **⚠ Extended**: moved 40% or more today and either stalled/fading/reversing in the recent window, or (with no
   recent data) the move came from short covering or long unwinding, i.e. traders exiting, which tends to fade.
+
+**🎯 Final call** picks one strike to buy and one to write:
+1. Direction from the flow bias: bullish → buy a call and write a put; bearish → buy a put and write a call;
+   neutral (between −0.1 and +0.1) → no trade.
+2. Candidates: on the buy side, strikes with buyers in control; on the write side, strikes with sellers in control.
+3. Skipped if extended, if momentum is fading or reversing, if the premium is rich (for a buy) or cheap (for a write).
+4. Score: 35% hot score, 30% pressure, 15% fresh buildup (long buildup for buys, short buildup for writes),
+   10% recent momentum building, 10% closeness to ATM. Highest wins. If nothing passes, it says **WAIT**.
+- Confidence counts four things: strong bias (|bias| ≥ 0.35), strong pressure (≥ 0.5), fresh buildup, momentum
+  building. 3–4 = High, 2 = Medium, 0–1 = Low.
+- "View is wrong if" is the spot level (support or resistance from max OI) that would break the direction. If Nifty
+  is already past it, the call is marked ✗ and confidence drops to Low.
+- Writing options needs margin and has large losses if the market moves against you.
 
 This is a scanner, not trading advice. Order-book quantities can be spoofed and NSE data is delayed.
 """)

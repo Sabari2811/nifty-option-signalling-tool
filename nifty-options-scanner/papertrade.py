@@ -69,7 +69,11 @@ def close(out: Path, pos: dict, exit_px: float, reason: str):
 def run(args):
     out = Path(args.out); out.mkdir(exist_ok=True)
     src = DemoSource() if args.demo else IndMoneySource(os.environ["INDSTOCKS_TOKEN"])
-    history, pos = History(), {"BUY": None, "SELL": None}
+    history = History()
+    state = out / "open_positions.json"  # lets a restarted run carry on with the same positions
+    pos = json.loads(state.read_text()) if state.exists() else {"BUY": None, "SELL": None}
+    if any(pos.values()):
+        print("Resumed open positions:", {k: v["contract"] for k, v in pos.items() if v})
     last_full = None
     print(f"Paper trading, interval {args.interval}s, logging to {out}/")
     while True:
@@ -105,6 +109,7 @@ def run(args):
                              "entry_time": t.isoformat(timespec="seconds"), "spot_at_entry": fc["spot"],
                              "direction": fc["direction"]}
                 print(f"  OPEN  {side} {new} @ {pick['ltp']} ({pick['confidence']})")
+        state.write_text(json.dumps(pos))
         if args.demo and args.cycles and len(open(out / "calls.jsonl").readlines()) >= args.cycles:
             break
         time.sleep(args.interval)
@@ -113,6 +118,8 @@ def run(args):
             px = price_of(last_full, cur["contract"])
             if px:
                 close(out, cur, px, "market close")
+                pos[side] = None
+    state.write_text(json.dumps(pos))
     report(out)
 
 

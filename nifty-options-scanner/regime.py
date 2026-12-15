@@ -11,9 +11,11 @@ Stages (all must pass, for the same setup, for CONFIRM_MIN consecutive updates):
 
 Setups:
   Support bounce    (Uptrend or Range) near support, put writers adding there, price bouncing      -> BUY CE
-  Breakout          (Uptrend) above the earlier resistance, call writers covering there            -> BUY CE
+  Breakout          (Uptrend or Range) above the earlier resistance, call writers covering there;
+                    in a Range put writers must also be moving in there                          -> BUY CE
   Resistance reject (Downtrend or Range) near resistance, call writers adding there, price falling -> BUY PE
-  Breakdown         (Downtrend) below the earlier support, put buyers unwinding there              -> BUY PE
+  Breakdown         (Downtrend or Range) below the earlier support, put writers exiting there;
+                    in a Range call writers must also be moving in there                         -> BUY PE
 
 Stop and target are Nifty levels: the level that made the setup (stop) and the next OI wall (target).
 """
@@ -175,13 +177,24 @@ class Engine:
             if (regime in ("Downtrend", "Range") and 0 <= R - spot <= near and (call_R or 0) >= OI_MOVE_PCT
                     and (put_R or 0) < OI_MOVE_PCT and falling):
                 cands.append(("Resistance reject", R + 0.5 * step, S))
-            if prev_lv and prev_lv["R"] and regime == "Uptrend" and spot > prev_lv["R"] + 0.2 * step:
-                c = self._oi_pct(self.tape[-1][2], then_oi, f"CE:{int(prev_lv['R'])}")
-                if c is not None and c <= -OI_MOVE_PCT:
+            # Breaks are allowed in a trend or a range. In a range the OI evidence must come from both sides:
+            # the defenders leaving the level AND the other side's writers taking it over.
+            now_oi = self.tape[-1][2]
+            if prev_lv and prev_lv["R"] and regime in ("Uptrend", "Range") and spot > prev_lv["R"] + 0.2 * step:
+                k = int(prev_lv["R"])
+                c = self._oi_pct(now_oi, then_oi, f"CE:{k}")   # call writers covering at old resistance
+                p = self._oi_pct(now_oi, then_oi, f"PE:{k}")   # put writers moving in: old resistance -> support
+                covering = c is not None and c <= -OI_MOVE_PCT
+                taken_over = p is not None and p >= OI_MOVE_PCT
+                if covering and (regime == "Uptrend" or taken_over):
                     cands.append(("Breakout", prev_lv["R"] - 0.5 * step, lv["R"] if R and R > prev_lv["R"] else lv["R2"]))
-            if prev_lv and prev_lv["S"] and regime == "Downtrend" and spot < prev_lv["S"] - 0.2 * step:
-                p = self._oi_pct(self.tape[-1][2], then_oi, f"PE:{int(prev_lv['S'])}")
-                if p is not None and p <= -OI_MOVE_PCT:
+            if prev_lv and prev_lv["S"] and regime in ("Downtrend", "Range") and spot < prev_lv["S"] - 0.2 * step:
+                k = int(prev_lv["S"])
+                p = self._oi_pct(now_oi, then_oi, f"PE:{k}")   # put writers exiting at old support
+                c = self._oi_pct(now_oi, then_oi, f"CE:{k}")   # call writers moving in: old support -> resistance
+                unwinding = p is not None and p <= -OI_MOVE_PCT
+                taken_over = c is not None and c >= OI_MOVE_PCT
+                if unwinding and (regime == "Downtrend" or taken_over):
                     cands.append(("Breakdown", prev_lv["S"] + 0.5 * step, lv["S"] if S and S < prev_lv["S"] else lv["S2"]))
         sides = {c[0] in BULL_SETUPS for c in cands}
         setup = cands[0] if len(sides) == 1 else None

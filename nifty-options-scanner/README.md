@@ -76,9 +76,11 @@ The Final call is a confirmation engine. It gives a call only when every stage p
    (the level giving way)? A change of 2% or more counts.
 4. **Price**: one of four setups:
    - *Support bounce* (Uptrend/Range): near support, put writers adding, price bouncing → **BUY CE**
-   - *Breakout* (Uptrend): above the earlier resistance while call writers cover there → **BUY CE**
+   - *Breakout* (Uptrend or Range): above the earlier resistance while call writers cover there → **BUY CE**.
+     In a Range, put writers must also be moving in at that strike.
    - *Resistance reject* (Downtrend/Range): near resistance, call writers adding, price falling → **BUY PE**
-   - *Breakdown* (Downtrend): below the earlier support while put buyers unwind there → **BUY PE**
+   - *Breakdown* (Downtrend or Range): below the earlier support while put writers exit there → **BUY PE**.
+     In a Range, call writers must also be moving in at that strike.
 5. **Hold**: the same setup for 3 updates in a row. No calls before 9:30 or after 15:00.
 
 The call is the ATM option. It is held until Nifty hits the stop (the level that made the setup) or the target

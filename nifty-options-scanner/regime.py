@@ -106,7 +106,7 @@ class Engine:
     # ------------------------------------------------------------------ main
     def update(self, chain: pd.DataFrame, meta: dict, at: dt.datetime | None = None) -> dict:
         at = at or dt.datetime.now(IST)
-        if self.last and self.tape and (at - self.tape[-1][0]).total_seconds() < MIN_GAP_SEC:
+        if getattr(self, "last", None) and self.tape and (at - self.tape[-1][0]).total_seconds() < MIN_GAP_SEC:
             return self.last
         self.last = self._update(chain, meta, at)
         return self.last

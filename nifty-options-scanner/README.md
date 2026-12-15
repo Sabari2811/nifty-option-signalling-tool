@@ -83,7 +83,8 @@ The Final call is a confirmation engine. It gives a call only when every stage p
    - *Resistance reject* (Downtrend/Range): near resistance, call writers adding, price falling → **BUY PE**
    - *Breakdown* (Downtrend or Range): below the earlier support while put writers exit there → **BUY PE**.
      In a Range, call writers must also be moving in at that strike.
-5. **Hold**: the same setup for 3 updates in a row. No calls before 9:30 or after 15:00.
+5. **Hold**: the same setup for 3 updates in a row. No calls before 9:30 or after 15:00, and none against a
+   strong options flow: no PE call while the flow bias is Strongly bullish, no CE call while it is Strongly bearish.
 
 The call is the first in-the-money strike (one below ATM for a call, one above for a put). It is closed at the first of:
 the option target, the option stop, Nifty reaching the target or stop level, a time stop (60 min) or 15:20.

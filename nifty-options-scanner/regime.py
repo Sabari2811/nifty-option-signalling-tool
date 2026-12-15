@@ -7,7 +7,8 @@ Stages (all must pass, for the same setup, for CONFIRM_MIN consecutive updates):
   3. OI action  What changed at the level over the last RECENT_MIN minutes:
                 writers adding (defending it), or short covering / long unwinding (it is giving way).
   4. Price      Bounce off support, rejection at resistance, or a break through a level.
-  5. Hold       The same setup for CONFIRM_MIN updates in a row.
+  5. Hold       The same setup for CONFIRM_MIN updates in a row, and not against a strong options flow
+                (no PE call while the flow bias is Strongly bullish, no CE call while it is Strongly bearish).
 
 Setups:
   Support bounce    (Uptrend or Range) near support, put writers adding there, price bouncing      -> BUY CE
@@ -53,6 +54,11 @@ TIME_STOP_MIN = 60        # exit if neither stop nor target is hit within this m
 MIN_GAP_SEC = 30          # several dashboards sharing one engine: ignore updates closer together than this
 
 BULL_SETUPS = {"Support bounce", "Breakout"}
+
+
+def against_flow(bull: bool, flow_bias: str | None) -> bool:
+    """A call against a strong options-flow bias (analytics.market_bias label) is not taken."""
+    return flow_bias == ("Strongly bearish" if bull else "Strongly bullish")
 
 
 class Engine:
@@ -232,6 +238,9 @@ class Engine:
             stages.append(("fail", "Hold", f"{name} blocked: trap detected on the "
                                            f"{'up' if blk['dir'] == 'up' else 'down'} side until {blk['until']:%H:%M}"))
             return {"verdict": "WAIT", "stages": stages, "spot": spot, "regime": regime, "levels": lv}
+        if name and against_flow(name in BULL_SETUPS, meta.get("flow_bias")):
+            stages.append(("fail", "Hold", f"{name} blocked: options flow is {meta['flow_bias'].lower()}"))
+            return {"verdict": "WAIT", "stages": stages, "spot": spot, "regime": regime, "levels": lv}
         if not name or self.setup_count < CONFIRM_MIN:
             stages.append(("wait", "Hold", f"{name} held {self.setup_count}/{CONFIRM_MIN}" if name
                            else "waiting for a setup"))
@@ -326,10 +335,13 @@ class Engine:
         ltp = chain.set_index(chain["type"] + ":" + chain["strike"].astype(int).astype(str))["ltp"]
         return self._manage(at, float(meta["spot"]), ltp)
 
-    def open_fast(self, call: dict, chain: pd.DataFrame, at: dt.datetime | None = None) -> bool:
-        """Open a call from the surge detector, if no call is open and the time window allows it."""
+    def open_fast(self, call: dict, chain: pd.DataFrame, at: dt.datetime | None = None,
+                  flow_bias: str | None = None) -> bool:
+        """Open a call from the surge detector, if no call is open, the time window allows it and it is
+        not against a strong options flow."""
         at = at or dt.datetime.now(IST)
-        if self.active or not (START <= at.time() < LAST_ENTRY) or np.isnan(call["entry_ltp"]):
+        if (self.active or not (START <= at.time() < LAST_ENTRY) or np.isnan(call["entry_ltp"])
+                or against_flow(call["bull"], flow_bias)):
             return False
         wall = call["target"]
         if wall is None:  # next OI wall in the move's direction

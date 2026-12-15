@@ -570,7 +570,7 @@ def dashboard():
 
     # --- Hero cards ----------------------------------------------------------
     buys, sells = top(df, "BUY", 10), top(df, "SELL", 10)
-    result, engine = run_engine(wide, meta)
+    result, engine = run_engine(wide, {**meta, "flow_bias": bias_label})
     final_panel(result, live)
     pnl_panel(engine)
 
@@ -644,7 +644,8 @@ def surge_watch():
         if r.get("block"):
             eng.set_block(r["block"])
         if r.get("action"):
-            eng.open_fast(r["action"], wide)
+            flow = market_bias(analyze(raw, meta["spot"], STRIKES_EACH_SIDE, itm_only=True))[1]
+            eng.open_fast(r["action"], wide, flow_bias=flow)
         changed = (id(eng.active), len(eng.closed)) != before
         STATE_DIR.mkdir(exist_ok=True)
         box["path"].write_bytes(pickle.dumps(eng))
@@ -725,7 +726,8 @@ Each contract counts in proportion to its hot score.
    - *Resistance reject* (Downtrend/Range): near resistance, call writers adding, price falling → **BUY PE**
    - *Breakdown* (Downtrend or Range): below the earlier support while put writers exit there → **BUY PE**.
      In a Range, call writers must also be moving in at that strike.
-5. **Hold**: the same setup for 3 updates in a row. No calls before 9:30 or after 15:00.
+5. **Hold**: the same setup for 3 updates in a row. No calls before 9:30 or after 15:00, and none against a
+   strong options flow: no PE call while the flow bias is Strongly bullish, no CE call while it is Strongly bearish.
 
 The call is the first in-the-money strike (one below ATM for a call, one above for a put). It is closed at the first of:
 the option target, the option stop, Nifty reaching the target or stop level, a time stop (60 min) or 15:20.

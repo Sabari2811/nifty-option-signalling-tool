@@ -162,6 +162,7 @@ def run_regime(args):
         try:
             raw, meta = src.fetch(default_expiry(src.expiries()))
             chain = analyze(raw, meta["spot"], 20)
+            meta["flow_bias"] = market_bias(analyze(raw, meta["spot"], STRIKES_EACH_SIDE, itm_only=True))[1]
             slow_due = last_slow is None or (t - last_slow).total_seconds() >= args.interval - 1
             if det:
                 sr = det.update(chain, meta, t)
@@ -171,7 +172,7 @@ def run_regime(args):
                     print(f"{t:%H:%M:%S} SURGE TRAP {sr['events'][-1]['text']}", flush=True)
                 if sr["status"] == "ARMED" and sr["events"] and sr["events"][-1]["time"] == t:
                     print(f"{t:%H:%M:%S} SURGE ARMED {sr['events'][-1]['text']}", flush=True)
-                if sr.get("action") and eng.open_fast(sr["action"], chain, t):
+                if sr.get("action") and eng.open_fast(sr["action"], chain, t, meta["flow_bias"]):
                     c = eng.active
                     print(f"{t:%H:%M:%S} SURGE {sr['events'][-1]['kind']}: {sr['events'][-1]['text']}\n"
                           f"  OPEN  BUY {c['contract']} @ {c['entry_ltp']} ({c['setup']}, stop {c['stop']:.0f}, "

@@ -13,6 +13,7 @@ Tuned for desktop screens (1366 px and wider), dark theme (`.streamlit/config.to
 - Header with market open/closed badge, data source and expiry picker
 - KPI strip: spot, ATM, PCR (OI and volume), support/resistance, options-flow bias gauge
 - 🎯 Final call: regime → OI levels → writers' action → price → hold, then BUY CE / BUY PE, or WAIT
+- ⚡ Surge watch (every 10 s): catches sudden bursts and judges genuine vs trap within 30–90 s
 - 💰 Live P&L: open trade, today's realised/total P&L, win rate and a table of every trade
 - Cards: hottest option, most bought, most sold
 - **On BUY** and **On SELL** tables side by side
@@ -96,5 +97,26 @@ The engine needs live data: it builds its own minute-by-minute history while the
 auto-refresh on, so allow about 10 minutes after opening the page before the first call is possible.
 
 `papertrade.py --engine regime` paper-trades these calls and reports how many made a profit.
+
+## ⚡ Surge watch: genuine move or trap?
+
+Every 10 seconds during market hours (INDmoney or Kite), the app looks for a sudden burst:
+
+1. **Armed**: Nifty moves 25+ points (or the first ITM option 8%+) within about a minute, *and* options volume runs
+   at 3× its normal pace over the last 15 minutes.
+2. **Judged** over the next 30–90 seconds, each check +1 (genuine) or −1 (trap):
+   - writers at the strike just crossed: covering (+1) or adding into the move (−1)
+   - the other side's writers one strike behind the move: adding (+1) or leaving (−1)
+   - price holding past the level, giving back under 40% of the spike (+1), or giving back over half (−1)
+   - bids vs asks on the first ITM option on the move's side (±1)
+   - that option's IV jumping 15%+ (−1: buyers overpaying in a panic)
+3. **Confirmed** (+3): a fast Final call: first ITM option, stop just behind the level, target the next OI wall.
+   **Trap** (−3): calls in the spike's direction are blocked for 10 minutes, and if price falls back through the
+   level the Final call fades it (buys the other side, stop just beyond the spike's extreme).
+   Neither within 90 seconds: **fizzled**. After a decision there is a 2-minute cooldown.
+
+The open trade's stops are also checked every 10 seconds. Option OI updates slower than price (roughly every
+30–60 s), so a burst usually takes about a minute to judge. `papertrade.py --engine regime --fast 10` paper-trades
+the Final call with the surge watch on.
 
 This is an analysis tool, not trading advice.

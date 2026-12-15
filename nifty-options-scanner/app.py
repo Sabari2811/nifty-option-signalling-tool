@@ -13,6 +13,7 @@ import streamlit as st
 
 from analytics import analyze, market_bias, summary, top
 from datetime import timedelta as _td
+from surge import POLL_SEC, SurgeDetector
 from regime import CONFIRM_MIN, LOT, PREMIUM_STOP_PCT, TIME_STOP_MIN, Engine
 import pickle
 import threading
@@ -260,7 +261,7 @@ def shared_engine(source: str, expiry: str, day: str):
         eng = pickle.loads(path.read_bytes())
     except Exception:  # noqa: BLE001  no file yet, or saved by an older version
         eng = Engine()
-    return {"engine": eng, "path": path, "lock": threading.Lock()}
+    return {"engine": eng, "path": path, "lock": threading.Lock(), "surge": SurgeDetector()}
 
 
 def run_engine(chain: pd.DataFrame, meta: dict) -> tuple[dict, Engine]:
@@ -586,6 +587,74 @@ def dashboard():
         table(df.sort_values(["strike", "type"]), WIDE, height=620)
 
 
+SURGE_COLORS = {"QUIET": MUTED, "WARMING UP": MUTED, "ARMED": ORANGE, "CONFIRMED": GREEN, "TRAP": RED,
+                "FIZZLED": MUTED, "FADE": ORANGE}
+
+
+@st.fragment(run_every=POLL_SEC if market_open() else None)
+def surge_watch():
+    """Fast loop: every POLL_SEC seconds look for a sudden burst, judge it, and check open-trade stops."""
+    import datetime as _dt
+    st.markdown("<div class='section'>⚡ Surge watch</div>", unsafe_allow_html=True)
+    if not market_open():
+        st.markdown("<div class='hint'>Runs every 10 s during market hours: catches a sudden burst of buying or "
+                    "selling and judges within 30–90 s whether it is genuine or a trap.</div>",
+                    unsafe_allow_html=True)
+        return
+    try:
+        raw, meta = source.fetch(expiry)
+    except Exception as e:  # noqa: BLE001
+        st.caption(f"Surge watch: fetch failed ({e})")
+        return
+    wide = analyze(raw, meta["spot"], 20)
+    box = shared_engine(src_name, meta["expiry"], _dt.date.today().isoformat())
+    with box["lock"]:
+        eng, det = box["engine"], box["surge"]
+        before = (id(eng.active), len(eng.closed))
+        r = det.update(wide, meta)
+        eng.manage(wide, meta)
+        if r.get("block"):
+            eng.set_block(r["block"])
+        if r.get("action"):
+            eng.open_fast(r["action"], wide)
+        changed = (id(eng.active), len(eng.closed)) != before
+        STATE_DIR.mkdir(exist_ok=True)
+        box["path"].write_bytes(pickle.dumps(eng))
+
+    status = r["status"]
+    colr = SURGE_COLORS.get(status, MUTED)
+    if status == "ARMED":
+        a = r["armed"]
+        body = (f"<b>{'Buying' if a['dir'] == 'up' else 'Selling'} burst at {a['level']:,.0f}</b>: "
+                f"{a['move']:+.0f} pts, volume {a['vol_x']:.1f}× normal. Judging genuine vs trap "
+                f"(score {a.get('score', 0):+d}"
+                + (": " + "; ".join(a.get("why", [])) if a.get("why") else "") + ")")
+    elif status in ("QUIET", "WARMING UP"):
+        mv = r.get("move")
+        body = ("Collecting 5 min of volume history" if status == "WARMING UP" else
+                f"No burst. Last {r.get('window', 60):.0f}s: {mv:+.0f} pts, volume {r.get('vol_x', 0):.1f}× normal"
+                if mv is not None else "No burst")
+    else:
+        ev = r["events"][-1] if r["events"] else None
+        body = ev["text"] if ev else ""
+    blk = getattr(eng, "block", None)
+    if blk and _dt.datetime.now(blk["until"].tzinfo) < blk["until"]:
+        body += (f" · <span style='color:{RED}'>⚠ Trap: {'buy' if blk['dir'] == 'up' else 'sell'}-side calls "
+                 f"blocked until {blk['until']:%H:%M}</span>")
+    st.markdown(f"<div class='final' style='--accent:{colr}; padding:10px 16px'>"
+                f"<span class='conf' style='margin-left:0'>{status}</span> &nbsp; {body}</div>",
+                unsafe_allow_html=True)
+    evs = [e for e in r["events"] if e["kind"] != "ARMED"][-5:]
+    if evs:
+        st.markdown("<div class='hint' style='margin-top:6px'>" + "<br>".join(
+            f"<span style='color:{SURGE_COLORS.get(e['kind'], MUTED)}'><b>{e['time']:%H:%M:%S} {e['kind']}</b></span>"
+            f" {'↑' if e['dir'] == 'up' else '↓'} {e['level']:,.0f}: {e['text']}" for e in reversed(evs))
+            + "</div>", unsafe_allow_html=True)
+    if changed:
+        st.rerun()  # a call opened or closed: refresh the Final call and P&L at once
+
+
+surge_watch()
 dashboard()
 
 with st.expander("ℹ️ How the signals are calculated"):
@@ -633,6 +702,17 @@ Each contract counts in proportion to its hot score.
 The call is the first in-the-money strike (one below ATM for a call, one above for a put). It is closed at the first of:
 the Nifty stop (the level that made the setup), the target (the next OI wall), a premium stop (option down 30%),
 a time stop (60 min) or 15:20. **💰 Live P&L** lists every trade taken today with entry, exit, result and ₹ per lot.
+
+**⚡ Surge watch** (every 10 s during market hours) catches sudden bursts:
+- **Armed** when Nifty moves 25+ pts (or the first ITM option 8%+) within about a minute *and* options volume runs
+  at 3× its normal pace over the last 15 min.
+- In the next 30–90 s it scores the burst: writers covering at the level crossed (+1) or adding into it (−1); the
+  other side's writers adding behind the move (+1) or leaving (−1); price holding past the level (+1) or giving
+  back over half the spike (−1); bids vs asks on the ITM option (±1); an IV jump of 15%+ (−1, panic buying).
+- **+3 → Confirmed**: a fast Final call (first ITM option, stop just behind the level, target the next OI wall).
+- **−3 → Trap**: calls in the spike's direction are blocked for 10 min, and if price falls back through the level
+  the Final call fades it (buys the other side, stop just beyond the spike's extreme).
+- It also checks the open trade's stops every 10 s. Option OI updates slower than price, so expect ~1 min to judge.
 
 This is a scanner, not trading advice. Order-book quantities can be spoofed and NSE data is delayed.
 """)

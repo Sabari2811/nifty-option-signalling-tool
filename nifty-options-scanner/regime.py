@@ -121,24 +121,8 @@ class Engine:
         stages = []
 
         # ---- manage an open call first: it is held until stop / target / square-off
-        if self.active:
-            a = self.active
-            a["opt_ltp"] = float(ltp.get(a["key"], a["opt_ltp"]))
-            bull = a["setup"] in BULL_SETUPS
-            hit_stop = spot <= a["stop"] if bull else spot >= a["stop"]
-            hit_tgt = a["target"] and (spot >= a["target"] if bull else spot <= a["target"])
-            prem_stop = a["opt_ltp"] <= a["entry_ltp"] * (1 - PREMIUM_STOP_PCT / 100)
-            timed_out = at - a["entry_time"] >= dt.timedelta(minutes=TIME_STOP_MIN)
-            reason = ("Nifty stop" if hit_stop else "target" if hit_tgt else
-                      f"premium stop (-{PREMIUM_STOP_PCT}%)" if prem_stop else
-                      f"time stop ({TIME_STOP_MIN} min)" if timed_out else
-                      "square-off" if at.time() >= SQUARE_OFF else None)
-            if reason:
-                a.update(exit_time=at, exit_spot=spot, exit_ltp=a["opt_ltp"], exit_reason=reason)
-                self.closed.append(a)
-                self.active = None
-            else:
-                return {"verdict": "IN TRADE", "call": a, "stages": [], "spot": spot}
+        if self._manage(at, spot, ltp):
+            return {"verdict": "IN TRADE", "call": self.active, "stages": [], "spot": spot}
 
         # ---- 1. regime
         o = meta.get("spot_open") or self.tape[0][1]
@@ -233,6 +217,11 @@ class Engine:
         if at.time() >= LAST_ENTRY:
             stages.append(("wait", "Hold", f"no new calls after {LAST_ENTRY:%H:%M}"))
             return {"verdict": "WAIT", "stages": stages, "spot": spot, "regime": regime, "levels": lv}
+        blk = getattr(self, "block", None)
+        if name and blk and at < blk["until"] and (name in BULL_SETUPS) == (blk["dir"] == "up"):
+            stages.append(("fail", "Hold", f"{name} blocked: trap detected on the "
+                                           f"{'up' if blk['dir'] == 'up' else 'down'} side until {blk['until']:%H:%M}"))
+            return {"verdict": "WAIT", "stages": stages, "spot": spot, "regime": regime, "levels": lv}
         if not name or self.setup_count < CONFIRM_MIN:
             stages.append(("wait", "Hold", f"{name} held {self.setup_count}/{CONFIRM_MIN}" if name
                            else "waiting for a setup"))
@@ -248,9 +237,56 @@ class Engine:
         self.active = {"setup": name, "type": typ, "strike": k, "key": key, "contract": f"NIFTY {int(k)} {typ}",
                        "entry_time": at, "entry_spot": spot, "entry_ltp": float(ltp.get(key, np.nan)),
                        "opt_ltp": float(ltp.get(key, np.nan)), "stop": setup[1], "target": setup[2],
-                       "regime": regime}
+                       "regime": regime, "bull": bull}
         self.setup, self.setup_count = None, 0
         return {"verdict": "NEW CALL", "call": self.active, "stages": stages, "spot": spot}
+
+    # ------------------------------------------------------------------ open-trade management
+    def _manage(self, at, spot, ltp) -> bool:
+        """Update the open call; close it if a stop/target hits. True while it stays open."""
+        if not self.active:
+            return False
+        a = self.active
+        a["opt_ltp"] = float(ltp.get(a["key"], a["opt_ltp"]))
+        bull = a.get("bull", a["setup"] in BULL_SETUPS)
+        hit_stop = spot <= a["stop"] if bull else spot >= a["stop"]
+        hit_tgt = a["target"] and (spot >= a["target"] if bull else spot <= a["target"])
+        prem_stop = a["opt_ltp"] <= a["entry_ltp"] * (1 - PREMIUM_STOP_PCT / 100)
+        timed_out = at - a["entry_time"] >= dt.timedelta(minutes=TIME_STOP_MIN)
+        reason = ("Nifty stop" if hit_stop else "target" if hit_tgt else
+                  f"premium stop (-{PREMIUM_STOP_PCT}%)" if prem_stop else
+                  f"time stop ({TIME_STOP_MIN} min)" if timed_out else
+                  "square-off" if at.time() >= SQUARE_OFF else None)
+        if reason:
+            a.update(exit_time=at, exit_spot=spot, exit_ltp=a["opt_ltp"], exit_reason=reason)
+            self.closed.append(a)
+            self.active = None
+            return False
+        return True
+
+    def manage(self, chain: pd.DataFrame, meta: dict, at: dt.datetime | None = None) -> bool:
+        """Fast path (every few seconds): only check the open call's stops and target."""
+        at = at or dt.datetime.now(IST)
+        ltp = chain.set_index(chain["type"] + ":" + chain["strike"].astype(int).astype(str))["ltp"]
+        return self._manage(at, float(meta["spot"]), ltp)
+
+    def open_fast(self, call: dict, chain: pd.DataFrame, at: dt.datetime | None = None) -> bool:
+        """Open a call from the surge detector, if no call is open and the time window allows it."""
+        at = at or dt.datetime.now(IST)
+        if self.active or not (START <= at.time() < LAST_ENTRY) or np.isnan(call["entry_ltp"]):
+            return False
+        target = call["target"]
+        if target is None:  # next OI wall in the move's direction
+            lv = self._levels(chain, call["entry_spot"])
+            target = lv["R"] if call["bull"] else lv["S"]
+        self.active = {**call, "target": target, "entry_time": at, "opt_ltp": call["entry_ltp"],
+                       "regime": "Surge"}
+        self.setup, self.setup_count = None, 0
+        return True
+
+    def set_block(self, block: dict):
+        """After a trap: no calls in the spike's direction until block['until']."""
+        self.block = block
 
     def _levels_from(self, snap, chain):
         """Levels as they were at an earlier tape entry (OI then, same strikes)."""

@@ -86,7 +86,7 @@ The Final call is a confirmation engine. It gives a call only when every stage p
 5. **Hold**: the same setup for 3 updates in a row. No calls before 9:30 or after 15:00.
 
 The call is the first in-the-money strike (one below ATM for a call, one above for a put). It is closed at the first of:
-the Nifty stop (the level that made the setup), the target (the next OI wall), a premium stop (option down 30%),
+the Nifty stop (the level that made the setup), the target (the next OI wall, capped at 1.5× the risk), a premium stop (option down 30%),
 a time stop (60 min) or 15:20.
 
 **💰 Live P&L** (below the Final call) shows the open trade's live P&L, today's realised and total P&L, the win

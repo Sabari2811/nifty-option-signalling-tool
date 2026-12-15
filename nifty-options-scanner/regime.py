@@ -19,7 +19,8 @@ Setups:
 
 The call is the first in-the-money strike (one strike below ATM for calls, above ATM for puts).
 Exits: Nifty stop, target, premium stop (option down PREMIUM_STOP_PCT%), time stop (TIME_STOP_MIN) or 15:20.
-Stop and target are Nifty levels: the level that made the setup (stop) and the next OI wall (target).
+Stop and target are Nifty levels: the level that made the setup (stop) and the next OI wall (target),
+the target capped at TARGET_RR x the risk so it stays reachable.
 """
 from __future__ import annotations
 
@@ -38,6 +39,7 @@ OI_MOVE_PCT = 2.0         # OI change at a level counts as adding/covering beyon
 START = dt.time(9, 30)    # opening range first
 LAST_ENTRY = dt.time(15, 0)
 SQUARE_OFF = dt.time(15, 20)
+TARGET_RR = 1.5          # target at most this many times the risk (entry to stop) away
 PREMIUM_STOP_PCT = 30     # exit if the option loses this % of its entry price
 TIME_STOP_MIN = 60        # exit if neither stop nor target is hit within this many minutes
 MIN_GAP_SEC = 30          # several dashboards sharing one engine: ignore updates closer together than this
@@ -236,17 +238,31 @@ class Engine:
         key = f"{typ}:{int(k)}"
         self.active = {"setup": name, "type": typ, "strike": k, "key": key, "contract": f"NIFTY {int(k)} {typ}",
                        "entry_time": at, "entry_spot": spot, "entry_ltp": float(ltp.get(key, np.nan)),
-                       "opt_ltp": float(ltp.get(key, np.nan)), "stop": setup[1], "target": setup[2],
+                       "opt_ltp": float(ltp.get(key, np.nan)), "stop": setup[1], "wall": setup[2],
+                       "target": self.cap_target(bull, spot, setup[1], setup[2]), "capped": True,
                        "regime": regime, "bull": bull}
         self.setup, self.setup_count = None, 0
         return {"verdict": "NEW CALL", "call": self.active, "stages": stages, "spot": spot}
 
     # ------------------------------------------------------------------ open-trade management
+    @staticmethod
+    def cap_target(bull: bool, entry_spot: float, stop: float, wall: float | None) -> float:
+        """Target = the next OI wall, but no further than TARGET_RR x the risk (entry to stop)."""
+        cap = entry_spot + (1 if bull else -1) * TARGET_RR * abs(entry_spot - stop)
+        if not wall:
+            return round(cap, 2)
+        return round(min(wall, cap) if bull else max(wall, cap), 2)
+
     def _manage(self, at, spot, ltp) -> bool:
         """Update the open call; close it if a stop/target hits. True while it stays open."""
         if not self.active:
             return False
         a = self.active
+        if not a.get("capped"):  # also caps calls opened before targets were capped
+            a["wall"] = a.get("wall", a["target"])
+            a["target"] = self.cap_target(a.get("bull", a["setup"] in BULL_SETUPS), a["entry_spot"], a["stop"],
+                                          a["target"])
+            a["capped"] = True
         a["opt_ltp"] = float(ltp.get(a["key"], a["opt_ltp"]))
         bull = a.get("bull", a["setup"] in BULL_SETUPS)
         hit_stop = spot <= a["stop"] if bull else spot >= a["stop"]
@@ -279,7 +295,8 @@ class Engine:
         if target is None:  # next OI wall in the move's direction
             lv = self._levels(chain, call["entry_spot"])
             target = lv["R"] if call["bull"] else lv["S"]
-        self.active = {**call, "target": target, "entry_time": at, "opt_ltp": call["entry_ltp"],
+        self.active = {**call, "wall": target, "capped": True, "entry_time": at, "opt_ltp": call["entry_ltp"],
+                       "target": self.cap_target(call["bull"], call["entry_spot"], call["stop"], target),
                        "regime": "Surge"}
         self.setup, self.setup_count = None, 0
         return True

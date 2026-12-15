@@ -14,7 +14,7 @@ import streamlit as st
 from analytics import analyze, market_bias, summary, top
 from datetime import timedelta as _td
 from surge import POLL_SEC, SurgeDetector
-from regime import CONFIRM_MIN, LOT, PREMIUM_STOP_PCT, TIME_STOP_MIN, Engine
+from regime import CONFIRM_MIN, LOT, TARGET_RR, PREMIUM_STOP_PCT, TIME_STOP_MIN, Engine
 import pickle
 import threading
 from pathlib import Path
@@ -240,7 +240,10 @@ def final_panel(r: dict, live: bool):
         f"<div class='price'>Entry ₹{call['entry_ltp']:,.2f} · now ₹{call['opt_ltp']:,.2f} "
         f"<span style='color:{pc}'><b>{pnl:+.2f}</b> ({100 * pnl / call['entry_ltp']:+.1f}%)</span></div>"
         f"<ul><li>Stop: Nifty {'below' if bull else 'above'} <b>{call['stop']:,.0f}</b></li>"
-        f"<li>Target: Nifty at <b>{tgt}</b></li>"
+        f"<li>Target: Nifty at <b>{tgt}</b>"
+        + (f" (capped at {TARGET_RR:g}× risk; OI wall {call['wall']:,.0f})"
+           if call.get("wall") and call["target"] and abs(call["wall"] - call["target"]) > 1 else "")
+        + "</li>"
         f"<li>Premium stop: option at or below <b>₹{call['entry_ltp'] * (1 - PREMIUM_STOP_PCT / 100):,.2f}</b> "
         f"(−{PREMIUM_STOP_PCT}%)</li>"
         f"<li>Time stop: <b>{call['entry_time'] + _td(minutes=TIME_STOP_MIN):%H:%M}</b> "
@@ -700,7 +703,7 @@ Each contract counts in proportion to its hot score.
 5. **Hold**: the same setup for 3 updates in a row. No calls before 9:30 or after 15:00.
 
 The call is the first in-the-money strike (one below ATM for a call, one above for a put). It is closed at the first of:
-the Nifty stop (the level that made the setup), the target (the next OI wall), a premium stop (option down 30%),
+the Nifty stop (the level that made the setup), the target (the next OI wall, capped at 1.5× the risk), a premium stop (option down 30%),
 a time stop (60 min) or 15:20. **💰 Live P&L** lists every trade taken today with entry, exit, result and ₹ per lot.
 
 **⚡ Surge watch** (every 10 s during market hours) catches sudden bursts:

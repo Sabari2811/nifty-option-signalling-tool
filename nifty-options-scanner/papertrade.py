@@ -126,7 +126,7 @@ def run(args):
 
 
 def run_regime(args):
-    """Paper-trade the confirmation engine: buy the ATM option on each confirmed call, exit on its stop/target."""
+    """Paper-trade the confirmation engine: buy the first ITM option on each confirmed call, exit on its stop/target."""
     out = Path(args.out); out.mkdir(exist_ok=True)
     src = DemoSource() if args.demo else IndMoneySource(os.environ["INDSTOCKS_TOKEN"])
     state = out / "engine.pkl"  # a restarted run keeps its tape, setup count and open call
@@ -155,7 +155,7 @@ def run_regime(args):
                                  "contract": c.get("contract"), "stages": r["stages"]})
         if r["verdict"] == "NEW CALL":
             print(f"  OPEN  BUY {c['contract']} @ {c['entry_ltp']} ({c['setup']}, stop {c['stop']:.0f}, "
-                  f"target {c['target'] or 0:.0f}; writers: {c['writer_alt']})")
+                  f"target {c['target'] or 0:.0f})")
         for a in eng.closed[seen:]:
             pts = a["exit_ltp"] - a["entry_ltp"]
             log(out, "trades.jsonl", {"side": "BUY", "contract": a["contract"], "confidence": a["setup"],

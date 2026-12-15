@@ -20,7 +20,7 @@ st.set_page_config(page_title="Nifty Options Hot-Scanner", page_icon="🔥", lay
                    initial_sidebar_state="expanded")
 
 # ----------------------------------------------------------------------------- design tokens
-STRIKES_EACH_SIDE = 7  # ITM strikes per side: 7 ITM calls (below ATM) + 7 ITM puts (above ATM), plus ATM CE & PE
+STRIKES_EACH_SIDE = 7  # ITM strikes per side: 7 ITM calls (below ATM) + 7 ITM puts (above ATM); no ATM, no OTM
 GREEN, RED, ORANGE, MUTED = "#22c55e", "#ef4444", "#f97316", "#8b949e"
 SURFACE, BORDER = "#161b22", "#30363d"
 SIGNAL_COLORS = {"BUYERS IN CONTROL": GREEN, "SELLERS IN CONTROL": RED, "MIXED": MUTED}
@@ -91,9 +91,9 @@ with st.sidebar:
                                      type="password", help="Generate at indstocks.com/app/api-trading")
 
     st.markdown("### 🎚️ Filters")
-    st.caption(f"Scanning ATM + {STRIKES_EACH_SIDE} ITM strikes for both calls and puts "
-               f"({2 * (STRIKES_EACH_SIDE + 1)} contracts). PCR, support/resistance and bias use "
-               f"the full ATM ± {STRIKES_EACH_SIDE} chain.")
+    st.caption(f"Scanning {STRIKES_EACH_SIDE} in-the-money strikes each for calls and puts "
+               f"({2 * STRIKES_EACH_SIDE} contracts, no ATM or OTM). Signals, cards, tables, flow bias and the "
+               f"Final call use only these. PCR and support/resistance read the whole chain's OI.")
     min_volume = st.number_input("Min volume (lots)", 0, value=0, step=1000)
     refresh = st.select_slider("Auto-refresh", options=[0, 15, 30, 60, 120, 300], value=60,
                                format_func=lambda s: "Off" if s == 0 else f"{s}s")
@@ -115,11 +115,11 @@ def get_source():
         elif src_name.startswith("Zerodha"):
             if not (api_key and access_token):
                 return None
-            st.session_state.src = KiteSource(api_key, access_token, strikes_each_side=STRIKES_EACH_SIDE + 2)
+            st.session_state.src = KiteSource(api_key, access_token, strikes_each_side=20)
         elif src_name.startswith("INDmoney"):
             if not access_token:
                 return None
-            st.session_state.src = IndMoneySource(access_token, strikes_each_side=STRIKES_EACH_SIDE + 2)
+            st.session_state.src = IndMoneySource(access_token, strikes_each_side=20)
         else:
             st.session_state.src = DemoSource()
         st.session_state.src_key = key
@@ -237,7 +237,7 @@ def final_panel(r: dict, live: bool):
         f"<span style='color:{pc}'><b>{pnl:+.2f}</b> ({100 * pnl / call['entry_ltp']:+.1f}%)</span></div>"
         f"<ul><li>Stop: Nifty {'below' if bull else 'above'} <b>{call['stop']:,.0f}</b></li>"
         f"<li>Target: Nifty {'at' if bull else 'at'} <b>{tgt}</b></li>"
-        f"<li>Option sellers: {call['writer_alt']} (the level being defended)</li></ul></div>",
+        "</ul></div>",
         unsafe_allow_html=True)
 
 
@@ -431,8 +431,9 @@ def dashboard():
     if live:
         history.add(df)
     df, tinfo = enrich(df, meta, history, window, live)
-    s, atm = summary(full), df["atm"].iloc[0]
-    bias, bias_label = market_bias(full)
+    wide = analyze(raw, meta["spot"], 20)  # every strike fetched: OI walls can sit far from ATM
+    s, atm = summary(wide, meta["spot"]), df["atm"].iloc[0]
+    bias, bias_label = market_bias(df)  # ITM contracts only
     if alerts_on:
         send_alerts(df)
 
@@ -445,8 +446,8 @@ def dashboard():
     kpi(k[1], "ATM strike", fmt_int(atm))
     kpi(k[2], "PCR · OI", f"{s['pcr_oi']:.2f}", "> 1 put-heavy")
     kpi(k[3], "PCR · Volume", f"{s['pcr_vol']:.2f}")
-    kpi(k[4], "Resistance", fmt_int(s["resistance"]), "max call OI")
-    kpi(k[5], "Support", fmt_int(s["support"]), "max put OI")
+    kpi(k[4], "Resistance", fmt_int(s["resistance"]), "max call OI above spot")
+    kpi(k[5], "Support", fmt_int(s["support"]), "max put OI below spot")
     bias_c = GREEN if bias > 0.1 else RED if bias < -0.1 else MUTED
     k[6].markdown(
         f"<div class='kpi'><div class='lbl'>Options flow bias</div>"
@@ -457,7 +458,7 @@ def dashboard():
     # --- Hero cards ----------------------------------------------------------
     buys, sells = top(df, "BUY", 10), top(df, "SELL", 10)
     engine = st.session_state.setdefault("engine", Engine())
-    final_panel(engine.update(analyze(raw, meta["spot"], 20), meta), live)
+    final_panel(engine.update(wide, meta), live)
 
     st.markdown("<div class='section'>Right now</div>", unsafe_allow_html=True)
     c = st.columns(3)
@@ -544,8 +545,8 @@ Each contract counts in proportion to its hot score.
      In a Range, call writers must also be moving in at that strike.
 5. **Hold**: the same setup for 3 updates in a row. No calls before 9:30 or after 15:00.
 
-The call is the ATM option. It is held until Nifty hits the stop (the level that made the setup) or the target
-(the next OI wall), or until 15:20. Option sellers can write at the defended level instead (shown on the call).
+The call is the first in-the-money strike (one below ATM for a call, one above for a put). It is held until Nifty hits the stop (the level that made the setup) or the target
+(the next OI wall), or until 15:20.
 
 This is a scanner, not trading advice. Order-book quantities can be spoofed and NSE data is delayed.
 """)

@@ -18,7 +18,7 @@ Tuned for desktop screens (1366 px and wider), dark theme (`.streamlit/config.to
 - Tabs: ranked by heat, timing, option chain, order book by strike, all contracts
 - Pop-up alerts when the hottest contract changes or a new strong signal appears
 
-The scan covers **ATM + 7 in-the-money strikes for both calls and puts** (16 contracts): the ATM call and the 7 call strikes below it, plus the ATM put and the 7 put strikes above it. Rankings, cards and tables use these 16. PCR, support/resistance and the flow bias use both sides of the full ATM ± 7 chain. Change `STRIKES_EACH_SIDE` in `app.py` to widen it.
+The scan covers **7 in-the-money strikes each for calls and puts** (14 contracts, no ATM or OTM): the 7 call strikes below ATM and the 7 put strikes above it. Signals, rankings, cards, tables, the flow bias and the Final call use only these. PCR and support/resistance read OI across the whole chain, because the OI walls that make support and resistance sit out of the money. Change `STRIKES_EACH_SIDE` in `app.py` to widen it.
 
 Screenshots are in `ui-screens/`.
 
@@ -83,8 +83,8 @@ The Final call is a confirmation engine. It gives a call only when every stage p
      In a Range, call writers must also be moving in at that strike.
 5. **Hold**: the same setup for 3 updates in a row. No calls before 9:30 or after 15:00.
 
-The call is the ATM option. It is held until Nifty hits the stop (the level that made the setup) or the target
-(the next OI wall), or until 15:20. Option sellers can write at the defended level instead (shown on the call).
+The call is the first in-the-money strike (one below ATM for a call, one above for a put). It is held until Nifty hits the stop (the level that made the setup) or the target
+(the next OI wall), or until 15:20.
 
 The engine needs live data: it builds its own minute-by-minute history while the dashboard is open with
 auto-refresh on, so allow about 10 minutes after opening the page before the first call is possible.

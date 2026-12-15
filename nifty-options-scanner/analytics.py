@@ -49,8 +49,8 @@ def analyze(df: pd.DataFrame, spot: float, strikes_each_side: int = 15,
     df["atm"] = atm
     df["dist"] = ((df["strike"] - atm) / STRIKE_STEP).round().astype(int)
     df = df[df["dist"].abs() <= strikes_each_side]
-    if itm_only:  # ATM + in-the-money only: calls at/below ATM, puts at/above ATM
-        df = df[((df["type"] == "CE") & (df["dist"] <= 0)) | ((df["type"] == "PE") & (df["dist"] >= 0))]
+    if itm_only:  # in-the-money only, ATM excluded: calls below ATM, puts above ATM
+        df = df[((df["type"] == "CE") & (df["dist"] < 0)) | ((df["type"] == "PE") & (df["dist"] > 0))]
     df = df[df["volume"] >= min_volume]
     df = df[df["ltp"] > 0]
     if df.empty:
@@ -95,13 +95,16 @@ def analyze(df: pd.DataFrame, spot: float, strikes_each_side: int = 15,
     return df.sort_values("hot_score", ascending=False).reset_index(drop=True)
 
 
-def summary(df: pd.DataFrame) -> dict:
-    """Chain-wide numbers for the header."""
+def summary(df: pd.DataFrame, spot: float | None = None) -> dict:
+    """Chain-wide numbers for the header. Resistance = biggest call OI above spot, support = biggest put OI
+    below spot (the same rule the Final call engine uses)."""
     ce, pe = df[df["type"] == "CE"], df[df["type"] == "PE"]
     pcr_oi = pe["oi"].sum() / ce["oi"].sum() if ce["oi"].sum() else np.nan
     pcr_vol = pe["volume"].sum() / ce["volume"].sum() if ce["volume"].sum() else np.nan
-    max_pain_ce = ce.loc[ce["oi"].idxmax(), "strike"] if not ce.empty else None  # resistance
-    max_pain_pe = pe.loc[pe["oi"].idxmax(), "strike"] if not pe.empty else None  # support
+    ce_r = ce[ce["strike"] > spot] if spot else ce
+    pe_s = pe[pe["strike"] < spot] if spot else pe
+    max_pain_ce = ce_r.loc[ce_r["oi"].idxmax(), "strike"] if not ce_r.empty else None  # resistance
+    max_pain_pe = pe_s.loc[pe_s["oi"].idxmax(), "strike"] if not pe_s.empty else None  # support
     return {
         "pcr_oi": pcr_oi, "pcr_vol": pcr_vol,
         "resistance": max_pain_ce, "support": max_pain_pe,

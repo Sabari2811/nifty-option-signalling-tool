@@ -17,6 +17,7 @@ Setups:
   Breakdown         (Downtrend or Range) below the earlier support, put writers exiting there;
                     in a Range call writers must also be moving in there                         -> BUY PE
 
+The call is the first in-the-money strike (one strike below ATM for calls, above ATM for puts).
 Stop and target are Nifty levels: the level that made the setup (stop) and the next OI wall (target).
 """
 from __future__ import annotations
@@ -221,16 +222,16 @@ class Engine:
             return {"verdict": "WAIT", "stages": stages, "spot": spot, "regime": regime, "levels": lv}
         stages.append(("ok", "Hold", f"{name} held {self.setup_count}/{CONFIRM_MIN}"))
 
-        # ---- the call: ATM option on the setup's side; option sellers write at the defended wall
+        # ---- the call: first in-the-money strike on the setup's side (never ATM or OTM)
         bull = name in BULL_SETUPS
         typ = "CE" if bull else "PE"
         atm = float(strikes[np.abs(strikes - spot).argmin()])
-        key = f"{typ}:{int(atm)}"
-        write = f"SELL {int(S)} PE" if bull else f"SELL {int(R)} CE"
-        self.active = {"setup": name, "type": typ, "strike": atm, "key": key, "contract": f"NIFTY {int(atm)} {typ}",
+        k = atm - step if bull else atm + step   # ITM call is below ATM, ITM put is above
+        key = f"{typ}:{int(k)}"
+        self.active = {"setup": name, "type": typ, "strike": k, "key": key, "contract": f"NIFTY {int(k)} {typ}",
                        "entry_time": at, "entry_spot": spot, "entry_ltp": float(ltp.get(key, np.nan)),
                        "opt_ltp": float(ltp.get(key, np.nan)), "stop": setup[1], "target": setup[2],
-                       "regime": regime, "writer_alt": write}
+                       "regime": regime}
         self.setup, self.setup_count = None, 0
         return {"verdict": "NEW CALL", "call": self.active, "stages": stages, "spot": spot}
 

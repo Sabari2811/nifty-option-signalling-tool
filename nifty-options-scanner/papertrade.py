@@ -24,7 +24,9 @@ import pandas as pd
 from analytics import analyze, market_bias, summary
 from decision import final_call
 from sources import DemoSource, IndMoneySource
+from regime import Engine
 from timing import IST, History, enrich, market_open
+import pickle
 
 STRIKES_EACH_SIDE = 7
 LOT = 65  # NSE Nifty lot size (units per lot)
@@ -123,6 +125,54 @@ def run(args):
     report(out)
 
 
+def run_regime(args):
+    """Paper-trade the confirmation engine: buy the ATM option on each confirmed call, exit on its stop/target."""
+    out = Path(args.out); out.mkdir(exist_ok=True)
+    src = DemoSource() if args.demo else IndMoneySource(os.environ["INDSTOCKS_TOKEN"])
+    state = out / "engine.pkl"  # a restarted run keeps its tape, setup count and open call
+    eng = pickle.loads(state.read_bytes()) if state.exists() else Engine()
+    seen = len(eng.closed)
+    print(f"Regime engine paper trading, interval {args.interval}s, logging to {out}/")
+    while True:
+        t = now()
+        if not args.demo and not market_open(t):
+            if t.time() > dt.time(15, 30) or t.weekday() >= 5:
+                break
+            time.sleep(30)
+            continue
+        try:
+            raw, meta = src.fetch()
+            chain = analyze(raw, meta["spot"], 20)
+            r = eng.update(chain, meta, t)
+        except Exception as e:  # noqa: BLE001
+            print(f"{t:%H:%M:%S} error: {e}")
+            time.sleep(args.interval)
+            continue
+        stages = " | ".join(f"{n}: {txt}" for ok, n, txt in r["stages"])
+        c = r.get("call") or {}
+        print(f"{t:%H:%M:%S} spot {r['spot']:.2f} {r['verdict']} {c.get('contract', '')} {stages}", flush=True)
+        log(out, "calls.jsonl", {"time": t.isoformat(timespec="seconds"), "spot": r["spot"], "verdict": r["verdict"],
+                                 "contract": c.get("contract"), "stages": r["stages"]})
+        if r["verdict"] == "NEW CALL":
+            print(f"  OPEN  BUY {c['contract']} @ {c['entry_ltp']} ({c['setup']}, stop {c['stop']:.0f}, "
+                  f"target {c['target'] or 0:.0f}; writers: {c['writer_alt']})")
+        for a in eng.closed[seen:]:
+            pts = a["exit_ltp"] - a["entry_ltp"]
+            log(out, "trades.jsonl", {"side": "BUY", "contract": a["contract"], "confidence": a["setup"],
+                                      "entry_time": a["entry_time"], "entry": a["entry_ltp"], "exit": a["exit_ltp"],
+                                      "exit_time": a["exit_time"], "exit_reason": a["exit_reason"],
+                                      "entry_spot": a["entry_spot"], "exit_spot": a["exit_spot"],
+                                      "pnl_pts": round(pts, 2), "pnl_pct": round(100 * pts / a["entry_ltp"], 2),
+                                      "pnl_rs_per_lot": round(pts * LOT, 2)})
+            print(f"  CLOSE {a['contract']} {a['entry_ltp']}→{a['exit_ltp']} {pts:+.2f} pts ({a['exit_reason']})")
+        seen = len(eng.closed)
+        state.write_bytes(pickle.dumps(eng))
+        if args.demo and args.cycles and len(open(out / "calls.jsonl").readlines()) >= args.cycles:
+            break
+        time.sleep(args.interval)
+    report(out)
+
+
 def report(out: Path):
     out = Path(out)
     f = out / "trades.jsonl"
@@ -146,5 +196,7 @@ if __name__ == "__main__":
     ap.add_argument("--demo", action="store_true", help="demo data, ignores market hours (for testing)")
     ap.add_argument("--cycles", type=int, default=0, help="with --demo: stop after N cycles")
     ap.add_argument("--report", metavar="DIR", help="only print the report for a finished run")
+    ap.add_argument("--engine", choices=["score", "regime"], default="score",
+                    help="score: the per-minute Final call; regime: the confirmation engine")
     a = ap.parse_args()
-    report(a.report) if a.report else run(a)
+    report(a.report) if a.report else (run_regime(a) if a.engine == "regime" else run(a))

@@ -1,0 +1,229 @@
+"""Confirmation engine: decide the regime, find the OI levels, watch what writers do there, wait for price to
+confirm, and only then give a call. Once given, the call is held until its stop or target is hit.
+
+Stages (all must pass, for the same setup, for CONFIRM_MIN consecutive updates):
+  1. Regime     Uptrend / Downtrend / Range, from the day's open, position in the day's range and the recent slope.
+  2. Levels     Support = biggest put-OI strike below spot. Resistance = biggest call-OI strike above spot.
+  3. OI action  What changed at the level over the last RECENT_MIN minutes:
+                writers adding (defending it), or short covering / long unwinding (it is giving way).
+  4. Price      Bounce off support, rejection at resistance, or a break through a level.
+  5. Hold       The same setup for CONFIRM_MIN updates in a row.
+
+Setups:
+  Support bounce    (Uptrend or Range) near support, put writers adding there, price bouncing      -> BUY CE
+  Breakout          (Uptrend) above the earlier resistance, call writers covering there            -> BUY CE
+  Resistance reject (Downtrend or Range) near resistance, call writers adding there, price falling -> BUY PE
+  Breakdown         (Downtrend) below the earlier support, put buyers unwinding there              -> BUY PE
+
+Stop and target are Nifty levels: the level that made the setup (stop) and the next OI wall (target).
+"""
+from __future__ import annotations
+
+import datetime as dt
+from collections import deque
+
+import numpy as np
+import pandas as pd
+
+from timing import IST
+
+RECENT_MIN = 10           # window for slope and OI change at levels
+CONFIRM_MIN = 3           # updates the setup must hold before the call
+OI_MOVE_PCT = 2.0         # OI change at a level counts as adding/covering beyond this % in RECENT_MIN
+START = dt.time(9, 30)    # opening range first
+LAST_ENTRY = dt.time(15, 0)
+SQUARE_OFF = dt.time(15, 20)
+
+BULL_SETUPS = {"Support bounce", "Breakout"}
+
+
+class Engine:
+    def __init__(self):
+        self.tape: deque[tuple[dt.datetime, float, pd.Series]] = deque()
+        self.setup: str | None = None
+        self.setup_count = 0
+        self.active: dict | None = None
+        self.closed: list[dict] = []
+
+    # ------------------------------------------------------------------ tape
+    def _record(self, at, spot, chain):
+        oi = chain.set_index(chain["type"] + ":" + chain["strike"].astype(int).astype(str))["oi"]
+        self.tape.append((at, spot, oi))
+        while self.tape and at - self.tape[0][0] > dt.timedelta(minutes=90):
+            self.tape.popleft()
+
+    def _ago(self, at, minutes):
+        """Tape entry closest to `minutes` ago, if at least 60% of that history exists."""
+        if len(self.tape) < 2:
+            return None
+        target = at - dt.timedelta(minutes=minutes)
+        snap = min(self.tape, key=lambda s: abs((s[0] - target).total_seconds()))
+        return snap if (at - snap[0]).total_seconds() >= 0.6 * minutes * 60 else None
+
+    def _recent_spots(self, at, minutes):
+        return [s for t, s, _ in self.tape if at - t <= dt.timedelta(minutes=minutes)]
+
+    # ------------------------------------------------------------------ helpers
+    @staticmethod
+    def _levels(chain, spot):
+        ce = chain[(chain["type"] == "CE") & (chain["strike"] > spot)]
+        pe = chain[(chain["type"] == "PE") & (chain["strike"] < spot)]
+        r = float(ce.loc[ce["oi"].idxmax(), "strike"]) if len(ce) else None
+        s = float(pe.loc[pe["oi"].idxmax(), "strike"]) if len(pe) else None
+        r2 = ce[ce["strike"] > r] if r else ce.iloc[0:0]
+        s2 = pe[pe["strike"] < s] if s else pe.iloc[0:0]
+        return {"R": r, "S": s,
+                "R2": float(r2.loc[r2["oi"].idxmax(), "strike"]) if len(r2) else None,
+                "S2": float(s2.loc[s2["oi"].idxmax(), "strike"]) if len(s2) else None,
+                "R_oi": float(ce["oi"].max()) if len(ce) else 0, "S_oi": float(pe["oi"].max()) if len(pe) else 0}
+
+    @staticmethod
+    def _oi_pct(now_oi, then_oi, key):
+        a, b = now_oi.get(key), then_oi.get(key) if then_oi is not None else None
+        if a is None or b is None or not b:
+            return None
+        return 100 * (a - b) / b
+
+    @staticmethod
+    def _word(pct, adding, cutting):
+        if pct is None:
+            return "n/a"
+        if pct >= OI_MOVE_PCT:
+            return f"{adding} ({pct:+.1f}%)"
+        if pct <= -OI_MOVE_PCT:
+            return f"{cutting} ({pct:+.1f}%)"
+        return f"steady ({pct:+.1f}%)"
+
+    # ------------------------------------------------------------------ main
+    def update(self, chain: pd.DataFrame, meta: dict, at: dt.datetime | None = None) -> dict:
+        at = at or dt.datetime.now(IST)
+        spot = float(meta["spot"])
+        self._record(at, spot, chain)
+        strikes = np.sort(chain["strike"].unique())
+        step = float(np.median(np.diff(strikes))) if len(strikes) > 1 else 50.0
+        near = max(step, 0.0015 * spot)
+        ltp = chain.set_index(chain["type"] + ":" + chain["strike"].astype(int).astype(str))["ltp"]
+        stages = []
+
+        # ---- manage an open call first: it is held until stop / target / square-off
+        if self.active:
+            a = self.active
+            a["opt_ltp"] = float(ltp.get(a["key"], a["opt_ltp"]))
+            bull = a["setup"] in BULL_SETUPS
+            hit_stop = spot <= a["stop"] if bull else spot >= a["stop"]
+            hit_tgt = a["target"] and (spot >= a["target"] if bull else spot <= a["target"])
+            if hit_stop or hit_tgt or at.time() >= SQUARE_OFF:
+                a.update(exit_time=at, exit_spot=spot, exit_ltp=a["opt_ltp"],
+                         exit_reason="stop" if hit_stop else "target" if hit_tgt else "square-off")
+                self.closed.append(a)
+                self.active = None
+            else:
+                return {"verdict": "IN TRADE", "call": a, "stages": [], "spot": spot}
+
+        # ---- 1. regime
+        o = meta.get("spot_open") or self.tape[0][1]
+        spots_today = [s for _, s, _ in self.tape]
+        hi = max(meta.get("spot_high") or spot, *spots_today)
+        lo = min(meta.get("spot_low") or spot, *spots_today)
+        pos = (spot - lo) / (hi - lo) if hi > lo else 0.5
+        then = self._ago(at, RECENT_MIN)
+        slope = spot - then[1] if then else None
+        if slope is None:
+            regime = "Warming up"
+            stages.append(("wait", "Regime", f"collecting {RECENT_MIN} min of data"))
+        else:
+            if spot > o and pos >= 0.6 and slope >= 0:
+                regime = "Uptrend"
+            elif spot < o and pos <= 0.4 and slope <= 0:
+                regime = "Downtrend"
+            else:
+                regime = "Range"
+            stages.append(("ok", "Regime", f"{regime}: {spot - o:+.0f} vs open {o:,.0f}, "
+                                            f"at {pos:.0%} of day range, {slope:+.0f} pts in {RECENT_MIN} min"))
+
+        # ---- 2. levels
+        lv = self._levels(chain, spot)
+        R, S = lv["R"], lv["S"]
+        stages.append(("ok" if R and S else "fail", "Levels",
+                       f"Support {S:,.0f} · Resistance {R:,.0f}" if R and S else "no OI walls found"))
+
+        # ---- 3. OI action at the levels
+        then_oi = then[2] if then else None
+        prev_lv = self._levels_from(then, chain) if then else None
+        oi = {k: self._oi_pct(self.tape[-1][2], then_oi, k) for k in
+              (f"PE:{int(S)}" if S else "", f"CE:{int(S)}" if S else "", f"CE:{int(R)}" if R else "",
+               f"PE:{int(R)}" if R else "")}
+        put_S, call_S = oi.get(f"PE:{int(S)}") if S else None, oi.get(f"CE:{int(S)}") if S else None
+        call_R, put_R = oi.get(f"CE:{int(R)}") if R else None, oi.get(f"PE:{int(R)}") if R else None
+        if then_oi is None:
+            stages.append(("wait", "OI at levels", "collecting history"))
+        else:
+            stages.append(("ok", "OI at levels",
+                           f"{S:,.0f} put writers {self._word(put_S, 'adding', 'unwinding')}, "
+                           f"{R:,.0f} call writers {self._word(call_R, 'adding', 'covering')}"))
+
+        # ---- 4. price + setup detection
+        last5 = self._recent_spots(at, 5)
+        lo5, hi5 = min(last5), max(last5)
+        rising = len(last5) >= 3 and spot > lo5 + 0.3 * step and spot >= last5[-2]
+        falling = len(last5) >= 3 and spot < hi5 - 0.3 * step and spot <= last5[-2]
+        cands = []
+        if then_oi is not None and R and S:
+            if (regime in ("Uptrend", "Range") and 0 <= spot - S <= near and (put_S or 0) >= OI_MOVE_PCT
+                    and (call_S or 0) < OI_MOVE_PCT and rising):
+                cands.append(("Support bounce", S - 0.5 * step, R))
+            if (regime in ("Downtrend", "Range") and 0 <= R - spot <= near and (call_R or 0) >= OI_MOVE_PCT
+                    and (put_R or 0) < OI_MOVE_PCT and falling):
+                cands.append(("Resistance reject", R + 0.5 * step, S))
+            if prev_lv and prev_lv["R"] and regime == "Uptrend" and spot > prev_lv["R"] + 0.2 * step:
+                c = self._oi_pct(self.tape[-1][2], then_oi, f"CE:{int(prev_lv['R'])}")
+                if c is not None and c <= -OI_MOVE_PCT:
+                    cands.append(("Breakout", prev_lv["R"] - 0.5 * step, lv["R"] if R and R > prev_lv["R"] else lv["R2"]))
+            if prev_lv and prev_lv["S"] and regime == "Downtrend" and spot < prev_lv["S"] - 0.2 * step:
+                p = self._oi_pct(self.tape[-1][2], then_oi, f"PE:{int(prev_lv['S'])}")
+                if p is not None and p <= -OI_MOVE_PCT:
+                    cands.append(("Breakdown", prev_lv["S"] + 0.5 * step, lv["S"] if S and S < prev_lv["S"] else lv["S2"]))
+        sides = {c[0] in BULL_SETUPS for c in cands}
+        setup = cands[0] if len(sides) == 1 else None
+        where = (f"{spot - S:+.0f} from support, {spot - R:+.0f} from resistance" if R and S else "")
+        if setup:
+            stages.append(("ok", "Price", f"{setup[0]} ({where})"))
+        else:
+            stages.append(("wait", "Price", ("conflicting setups" if len(sides) > 1 else
+                                              "no bounce, rejection or break at a level yet") + f" · {where}"))
+
+        # ---- 5. hold for CONFIRM_MIN updates
+        name = setup[0] if setup else None
+        self.setup_count = self.setup_count + 1 if name and name == self.setup else (1 if name else 0)
+        self.setup = name
+        if at.time() < START:
+            stages.append(("wait", "Hold", f"opening range: no calls before {START:%H:%M}"))
+            return {"verdict": "WAIT", "stages": stages, "spot": spot, "regime": regime, "levels": lv}
+        if at.time() >= LAST_ENTRY:
+            stages.append(("wait", "Hold", f"no new calls after {LAST_ENTRY:%H:%M}"))
+            return {"verdict": "WAIT", "stages": stages, "spot": spot, "regime": regime, "levels": lv}
+        if not name or self.setup_count < CONFIRM_MIN:
+            stages.append(("wait", "Hold", f"{name} held {self.setup_count}/{CONFIRM_MIN}" if name
+                           else "waiting for a setup"))
+            return {"verdict": "WAIT", "stages": stages, "spot": spot, "regime": regime, "levels": lv}
+        stages.append(("ok", "Hold", f"{name} held {self.setup_count}/{CONFIRM_MIN}"))
+
+        # ---- the call: ATM option on the setup's side; option sellers write at the defended wall
+        bull = name in BULL_SETUPS
+        typ = "CE" if bull else "PE"
+        atm = float(strikes[np.abs(strikes - spot).argmin()])
+        key = f"{typ}:{int(atm)}"
+        write = f"SELL {int(S)} PE" if bull else f"SELL {int(R)} CE"
+        self.active = {"setup": name, "type": typ, "strike": atm, "key": key, "contract": f"NIFTY {int(atm)} {typ}",
+                       "entry_time": at, "entry_spot": spot, "entry_ltp": float(ltp.get(key, np.nan)),
+                       "opt_ltp": float(ltp.get(key, np.nan)), "stop": setup[1], "target": setup[2],
+                       "regime": regime, "writer_alt": write}
+        self.setup, self.setup_count = None, 0
+        return {"verdict": "NEW CALL", "call": self.active, "stages": stages, "spot": spot}
+
+    def _levels_from(self, snap, chain):
+        """Levels as they were at an earlier tape entry (OI then, same strikes)."""
+        t, s, oi = snap
+        old = chain[["type", "strike"]].copy()
+        old["oi"] = (old["type"] + ":" + old["strike"].astype(int).astype(str)).map(oi)
+        return self._levels(old.dropna(), s)

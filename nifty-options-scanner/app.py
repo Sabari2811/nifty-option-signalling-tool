@@ -12,7 +12,11 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from analytics import analyze, market_bias, summary, top
-from regime import CONFIRM_MIN, Engine
+from datetime import timedelta as _td
+from regime import CONFIRM_MIN, LOT, PREMIUM_STOP_PCT, TIME_STOP_MIN, Engine
+import pickle
+import threading
+from pathlib import Path
 from sources import default_expiry, DemoSource, IndMoneySource, KiteSource, NSESource
 from timing import History, enrich, market_open
 
@@ -126,7 +130,6 @@ def get_source():
         st.session_state.pop("expiries", None)
         st.session_state.pop("seen_signals", None)
         st.session_state.pop("history", None)
-        st.session_state.pop("engine", None)
         st.session_state.pop("last_hot", None)
     return st.session_state.src
 
@@ -209,7 +212,7 @@ def final_panel(r: dict, live: bool):
         head = f"<span style='color:{MUTED}'>WAIT</span>"
     st.markdown(f"<div class='section'>🎯 Final call · {head}</div>"
                 "<div class='hint'>Regime → OI levels → what writers do at the level → price confirms → "
-                f"setup holds {CONFIRM_MIN} min. Only then a call, held until its stop or target."
+                f"setup holds {CONFIRM_MIN} min. Only then a call, held until a stop or the target hits."
                 + ("" if live else " <b>Market closed: the engine needs live data.</b>") + "</div>",
                 unsafe_allow_html=True)
     if r["stages"]:
@@ -236,9 +239,90 @@ def final_panel(r: dict, live: bool):
         f"<div class='price'>Entry ₹{call['entry_ltp']:,.2f} · now ₹{call['opt_ltp']:,.2f} "
         f"<span style='color:{pc}'><b>{pnl:+.2f}</b> ({100 * pnl / call['entry_ltp']:+.1f}%)</span></div>"
         f"<ul><li>Stop: Nifty {'below' if bull else 'above'} <b>{call['stop']:,.0f}</b></li>"
-        f"<li>Target: Nifty {'at' if bull else 'at'} <b>{tgt}</b></li>"
+        f"<li>Target: Nifty at <b>{tgt}</b></li>"
+        f"<li>Premium stop: option at or below <b>₹{call['entry_ltp'] * (1 - PREMIUM_STOP_PCT / 100):,.2f}</b> "
+        f"(−{PREMIUM_STOP_PCT}%)</li>"
+        f"<li>Time stop: <b>{call['entry_time'] + _td(minutes=TIME_STOP_MIN):%H:%M}</b> "
+        f"({TIME_STOP_MIN} min after entry)</li>"
         "</ul></div>",
         unsafe_allow_html=True)
+
+
+STATE_DIR = Path(__file__).parent / ".state"
+
+
+@st.cache_resource
+def shared_engine(source: str, expiry: str, day: str):
+    """One engine per source, expiry and day, shared by every open tab and saved to disk, so trades taken
+    today survive page reloads and app restarts."""
+    path = STATE_DIR / f"engine-{source.split()[0]}-{expiry}-{day}.pkl"
+    try:
+        eng = pickle.loads(path.read_bytes())
+    except Exception:  # noqa: BLE001  no file yet, or saved by an older version
+        eng = Engine()
+    return {"engine": eng, "path": path, "lock": threading.Lock()}
+
+
+def run_engine(chain: pd.DataFrame, meta: dict) -> tuple[dict, Engine]:
+    import datetime as _dt
+    box = shared_engine(src_name, meta["expiry"], _dt.date.today().isoformat())
+    with box["lock"]:
+        r = box["engine"].update(chain, meta)
+        STATE_DIR.mkdir(exist_ok=True)
+        box["path"].write_bytes(pickle.dumps(box["engine"]))
+    return r, box["engine"]
+
+
+def pnl_panel(eng: Engine):
+    """Live P&L: the open trade, today's closed trades, and totals (per lot of LOT units)."""
+    st.markdown("<div class='section'>💰 Live P&L · Final call trades today</div>"
+                f"<div class='hint'>Buying 1 lot ({LOT} units) at each call's entry price; exits at the "
+                "option's price when a stop, target, premium stop, time stop or 15:20 hits. "
+                "No brokerage, taxes or slippage.</div>", unsafe_allow_html=True)
+    closed = eng.closed
+    a = eng.active
+    realised = sum((t["exit_ltp"] - t["entry_ltp"]) * LOT for t in closed)
+    open_pnl = (a["opt_ltp"] - a["entry_ltp"]) * LOT if a else 0.0
+    wins = sum(t["exit_ltp"] > t["entry_ltp"] for t in closed)
+    k = st.columns(5)
+    def money(v):
+        return f"<span style='color:{GREEN if v >= 0 else RED}'>{'+' if v >= 0 else '−'}₹{abs(v):,.0f}</span>"
+    kpi(k[0], "Open trade", money(open_pnl) if a else "—", a["contract"] if a else "no open trade")
+    kpi(k[1], "Realised today", money(realised), f"{len(closed)} closed")
+    kpi(k[2], "Total today", money(realised + open_pnl), "realised + open")
+    kpi(k[3], "Win rate", f"{100 * wins / len(closed):.0f}%" if closed else "—",
+        f"{wins} profit · {len(closed) - wins} loss" if closed else "no closed trades")
+    best = max(((t["exit_ltp"] - t["entry_ltp"]) * LOT for t in closed), default=None)
+    kpi(k[4], "Best trade", money(best) if best is not None else "—")
+
+    rows = []
+    for i, t in enumerate(closed + ([a] if a else []), 1):
+        is_open = t is a
+        exit_px = t["opt_ltp"] if is_open else t["exit_ltp"]
+        pts = exit_px - t["entry_ltp"]
+        rows.append({
+            "#": str(i), "Option": t["contract"].replace("NIFTY ", ""), "Setup": t["setup"],
+            "Entry time": f"{t['entry_time']:%H:%M}", "Entry ₹": f"{t['entry_ltp']:,.2f}",
+            "Exit time": "open" if is_open else f"{t['exit_time']:%H:%M}",
+            "Exit ₹": f"{exit_px:,.2f}" + (" (now)" if is_open else ""),
+            "Held": f"{((t.get('exit_time') or eng.tape[-1][0]) - t['entry_time']).total_seconds() / 60:.0f} min",
+            "Exit reason": "—" if is_open else t["exit_reason"],
+            "P&L pts": f"{pts:+.2f}", "P&L %": f"{100 * pts / t['entry_ltp']:+.1f}%",
+            "₹ / lot": f"{pts * LOT:+,.0f}",
+            "Result": ("● OPEN" if is_open else "✔ PROFIT" if pts > 0 else "✘ LOSS"),
+        })
+    if not rows:
+        st.markdown("<div class='hint'>No trades yet today. A trade appears here when the Final call "
+                    "confirms a setup.</div>", unsafe_allow_html=True)
+        return
+    tdf = pd.DataFrame(rows)
+    def color(v):
+        return (f"color:{GREEN}; font-weight:700" if str(v).startswith(("+", "✔")) else
+                f"color:{RED}; font-weight:700" if str(v).startswith(("-", "✘")) else
+                f"color:{ORANGE}; font-weight:700" if str(v).startswith("●") else "")
+    sty = tdf.style.map(color, subset=["P&L pts", "P&L %", "₹ / lot", "Result"])
+    st.dataframe(sty, hide_index=True, width="stretch",
+                 column_config={"#": st.column_config.TextColumn(width=30)})
 
 
 # Compact column set: fits a half-width panel on a 1366 px screen
@@ -457,8 +541,9 @@ def dashboard():
 
     # --- Hero cards ----------------------------------------------------------
     buys, sells = top(df, "BUY", 10), top(df, "SELL", 10)
-    engine = st.session_state.setdefault("engine", Engine())
-    final_panel(engine.update(wide, meta), live)
+    result, engine = run_engine(wide, meta)
+    final_panel(result, live)
+    pnl_panel(engine)
 
     st.markdown("<div class='section'>Right now</div>", unsafe_allow_html=True)
     c = st.columns(3)
@@ -545,8 +630,9 @@ Each contract counts in proportion to its hot score.
      In a Range, call writers must also be moving in at that strike.
 5. **Hold**: the same setup for 3 updates in a row. No calls before 9:30 or after 15:00.
 
-The call is the first in-the-money strike (one below ATM for a call, one above for a put). It is held until Nifty hits the stop (the level that made the setup) or the target
-(the next OI wall), or until 15:20.
+The call is the first in-the-money strike (one below ATM for a call, one above for a put). It is closed at the first of:
+the Nifty stop (the level that made the setup), the target (the next OI wall), a premium stop (option down 30%),
+a time stop (60 min) or 15:20. **💰 Live P&L** lists every trade taken today with entry, exit, result and ₹ per lot.
 
 This is a scanner, not trading advice. Order-book quantities can be spoofed and NSE data is delayed.
 """)

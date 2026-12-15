@@ -24,12 +24,11 @@ import pandas as pd
 from analytics import analyze, market_bias, summary
 from decision import final_call
 from sources import DemoSource, IndMoneySource, default_expiry
-from regime import Engine
+from regime import LOT, Engine
 from timing import IST, History, enrich, market_open
 import pickle
 
 STRIKES_EACH_SIDE = 7
-LOT = 65  # NSE Nifty lot size (units per lot)
 
 
 def now() -> dt.datetime:

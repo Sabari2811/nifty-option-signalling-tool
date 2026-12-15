@@ -41,3 +41,5 @@ data/snapshots/
 logs/
 docs/archive/
 *_Review.txt
+# Dashboard engine state (today's trades)
+.state/

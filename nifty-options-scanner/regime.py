@@ -18,6 +18,7 @@ Setups:
                     in a Range call writers must also be moving in there                         -> BUY PE
 
 The call is the first in-the-money strike (one strike below ATM for calls, above ATM for puts).
+Exits: Nifty stop, target, premium stop (option down PREMIUM_STOP_PCT%), time stop (TIME_STOP_MIN) or 15:20.
 Stop and target are Nifty levels: the level that made the setup (stop) and the next OI wall (target).
 """
 from __future__ import annotations
@@ -30,12 +31,16 @@ import pandas as pd
 
 from timing import IST
 
+LOT = 65                  # NSE Nifty lot size (units per lot), for ₹ P&L
 RECENT_MIN = 10           # window for slope and OI change at levels
 CONFIRM_MIN = 3           # updates the setup must hold before the call
 OI_MOVE_PCT = 2.0         # OI change at a level counts as adding/covering beyond this % in RECENT_MIN
 START = dt.time(9, 30)    # opening range first
 LAST_ENTRY = dt.time(15, 0)
 SQUARE_OFF = dt.time(15, 20)
+PREMIUM_STOP_PCT = 30     # exit if the option loses this % of its entry price
+TIME_STOP_MIN = 60        # exit if neither stop nor target is hit within this many minutes
+MIN_GAP_SEC = 30          # several dashboards sharing one engine: ignore updates closer together than this
 
 BULL_SETUPS = {"Support bounce", "Breakout"}
 
@@ -47,6 +52,7 @@ class Engine:
         self.setup_count = 0
         self.active: dict | None = None
         self.closed: list[dict] = []
+        self.last: dict | None = None
 
     # ------------------------------------------------------------------ tape
     def _record(self, at, spot, chain):
@@ -100,6 +106,12 @@ class Engine:
     # ------------------------------------------------------------------ main
     def update(self, chain: pd.DataFrame, meta: dict, at: dt.datetime | None = None) -> dict:
         at = at or dt.datetime.now(IST)
+        if self.last and self.tape and (at - self.tape[-1][0]).total_seconds() < MIN_GAP_SEC:
+            return self.last
+        self.last = self._update(chain, meta, at)
+        return self.last
+
+    def _update(self, chain: pd.DataFrame, meta: dict, at: dt.datetime) -> dict:
         spot = float(meta["spot"])
         self._record(at, spot, chain)
         strikes = np.sort(chain["strike"].unique())
@@ -115,9 +127,14 @@ class Engine:
             bull = a["setup"] in BULL_SETUPS
             hit_stop = spot <= a["stop"] if bull else spot >= a["stop"]
             hit_tgt = a["target"] and (spot >= a["target"] if bull else spot <= a["target"])
-            if hit_stop or hit_tgt or at.time() >= SQUARE_OFF:
-                a.update(exit_time=at, exit_spot=spot, exit_ltp=a["opt_ltp"],
-                         exit_reason="stop" if hit_stop else "target" if hit_tgt else "square-off")
+            prem_stop = a["opt_ltp"] <= a["entry_ltp"] * (1 - PREMIUM_STOP_PCT / 100)
+            timed_out = at - a["entry_time"] >= dt.timedelta(minutes=TIME_STOP_MIN)
+            reason = ("Nifty stop" if hit_stop else "target" if hit_tgt else
+                      f"premium stop (-{PREMIUM_STOP_PCT}%)" if prem_stop else
+                      f"time stop ({TIME_STOP_MIN} min)" if timed_out else
+                      "square-off" if at.time() >= SQUARE_OFF else None)
+            if reason:
+                a.update(exit_time=at, exit_spot=spot, exit_ltp=a["opt_ltp"], exit_reason=reason)
                 self.closed.append(a)
                 self.active = None
             else:

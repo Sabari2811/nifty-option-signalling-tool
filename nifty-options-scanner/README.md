@@ -13,6 +13,7 @@ Tuned for desktop screens (1366 px and wider), dark theme (`.streamlit/config.to
 - Header with market open/closed badge, data source and expiry picker
 - KPI strip: spot, ATM, PCR (OI and volume), support/resistance, options-flow bias gauge
 - 🎯 Final call: regime → OI levels → writers' action → price → hold, then BUY CE / BUY PE, or WAIT
+- 💰 Live P&L: open trade, today's realised/total P&L, win rate and a table of every trade
 - Cards: hottest option, most bought, most sold
 - **On BUY** and **On SELL** tables side by side
 - Tabs: ranked by heat, timing, option chain, order book by strike, all contracts
@@ -20,7 +21,7 @@ Tuned for desktop screens (1366 px and wider), dark theme (`.streamlit/config.to
 
 The scan covers **7 in-the-money strikes each for calls and puts** (14 contracts, no ATM or OTM): the 7 call strikes below ATM and the 7 put strikes above it. Signals, rankings, cards, tables, the flow bias and the Final call use only these. PCR and support/resistance read OI across the whole chain, because the OI walls that make support and resistance sit out of the money. Change `STRIKES_EACH_SIDE` in `app.py` to widen it.
 
-Screenshots are in `ui-screens/`.
+Screenshots are in `ui-screens/`. `9-live-pnl.png` shows the P&L panel with sample trades.
 
 ## Run it (on your own computer)
 
@@ -83,8 +84,13 @@ The Final call is a confirmation engine. It gives a call only when every stage p
      In a Range, call writers must also be moving in at that strike.
 5. **Hold**: the same setup for 3 updates in a row. No calls before 9:30 or after 15:00.
 
-The call is the first in-the-money strike (one below ATM for a call, one above for a put). It is held until Nifty hits the stop (the level that made the setup) or the target
-(the next OI wall), or until 15:20.
+The call is the first in-the-money strike (one below ATM for a call, one above for a put). It is closed at the first of:
+the Nifty stop (the level that made the setup), the target (the next OI wall), a premium stop (option down 30%),
+a time stop (60 min) or 15:20.
+
+**💰 Live P&L** (below the Final call) shows the open trade's live P&L, today's realised and total P&L, the win
+rate, and a table of every trade: option, setup, entry and exit time and price, exit reason, P&L and Profit/Loss.
+The engine and its trades are shared by every open tab and saved in `.state/`, so a page reload keeps them.
 
 The engine needs live data: it builds its own minute-by-minute history while the dashboard is open with
 auto-refresh on, so allow about 10 minutes after opening the page before the first call is possible.

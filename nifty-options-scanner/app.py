@@ -263,6 +263,19 @@ def _delta_lines(call, bull, tgt) -> str:
             f"Nifty {'below' if bull else 'above'} {call['stop']:,.0f}) · reward 1:{gain / loss:.1f}</li>")
 
 
+def _tgt_cell(t) -> str:
+    """Option price (Nifty level) for delta-based trades; the Nifty level for older ones."""
+    n = f"N {t['target']:,.0f}" if t.get("target") else "—"
+    return f"₹{t['target_ltp']:,.2f} ({n})" if "target_ltp" in t else n
+
+
+def _stop_cell(t) -> str:
+    n = f"N {t['stop']:,.0f}"
+    if "stop_ltp" in t:
+        return f"₹{t['stop_ltp']:,.2f} ({n})"
+    return f"{n} · ₹{t['entry_ltp'] * (1 - PREMIUM_STOP_PCT / 100):,.2f}"
+
+
 STATE_DIR = Path(__file__).parent / ".state"
 
 
@@ -318,6 +331,7 @@ def pnl_panel(eng: Engine):
         rows.append({
             "#": str(i), "Option": t["contract"].replace("NIFTY ", ""), "Setup": t["setup"],
             "Entry time": f"{t['entry_time']:%H:%M}", "Entry ₹": f"{t['entry_ltp']:,.2f}",
+            "Target": _tgt_cell(t), "Stop": _stop_cell(t),
             "Exit time": "open" if is_open else f"{t['exit_time']:%H:%M}",
             "Exit ₹": f"{exit_px:,.2f}" + (" (now)" if is_open else ""),
             "Held": f"{((t.get('exit_time') or eng.tape[-1][0]) - t['entry_time']).total_seconds() / 60:.0f} min",

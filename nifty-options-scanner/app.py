@@ -14,7 +14,7 @@ import streamlit as st
 from analytics import analyze, market_bias, summary, top
 from datetime import timedelta as _td
 from surge import POLL_SEC, SurgeDetector
-from regime import CONFIRM_MIN, LOT, PREMIUM_STOP_PCT, TIME_STOP_MIN, Engine
+from regime import CONFIRM_MIN, LOT, PREMIUM_STOP_PCT, TIME_STOP_MIN, Engine, against_flow
 import pickle
 import threading
 from pathlib import Path
@@ -202,7 +202,7 @@ def card(col, tag, row, accent):
 STAGE_ICON = {"ok": ("✓", GREEN), "wait": ("…", ORANGE), "fail": ("✗", RED)}
 
 
-def final_panel(r: dict, live: bool):
+def final_panel(r: dict, live: bool, flow: str | None = None):
     """Final call from the confirmation engine: the five stages, then the call (or what it is waiting for)."""
     call = r.get("call")
     if call:
@@ -237,6 +237,9 @@ def final_panel(r: dict, live: bool):
         f"<div class='tag'>{'New call' if r['verdict'] == 'NEW CALL' else 'Active call'} · since "
         f"{call['entry_time']:%H:%M} · Nifty {call['entry_spot']:,.2f} at entry</div>"
         f"<div class='verdict'>BUY {call['contract']}</div>"
+        + (f"<div class='price' style='color:{ORANGE}'>⚠ Against the options flow ({flow.lower()}): "
+           "the bias filter would not take this call now. It stays open on its own stop, target and time stop."
+           "</div>" if against_flow(bull, flow) else "") +
         f"<div class='price'>Entry ₹{call['entry_ltp']:,.2f} · now ₹{call['opt_ltp']:,.2f} "
         f"<span style='color:{pc}'><b>{pnl:+.2f}</b> ({100 * pnl / call['entry_ltp']:+.1f}%)</span></div>"
         + (_delta_lines(call, bull, tgt) if "stop_ltp" in call else
@@ -330,12 +333,11 @@ def pnl_panel(eng: Engine):
         pts = exit_px - t["entry_ltp"]
         rows.append({
             "#": str(i), "Option": t["contract"].replace("NIFTY ", ""), "Setup": t["setup"],
-            "Entry time": f"{t['entry_time']:%H:%M}", "Entry ₹": f"{t['entry_ltp']:,.2f}",
+            "Entry": f"{t['entry_time']:%H:%M} · {t['entry_ltp']:,.2f}",
             "Target": _tgt_cell(t), "Stop": _stop_cell(t),
-            "Exit time": "open" if is_open else f"{t['exit_time']:%H:%M}",
-            "Exit ₹": f"{exit_px:,.2f}" + (" (now)" if is_open else ""),
-            "Held": f"{((t.get('exit_time') or eng.tape[-1][0]) - t['entry_time']).total_seconds() / 60:.0f} min",
-            "Exit reason": "—" if is_open else t["exit_reason"],
+            "Exit": (f"now · {exit_px:,.2f}" if is_open else f"{t['exit_time']:%H:%M} · {exit_px:,.2f}"),
+            "Held": f"{((t.get('exit_time') or eng.tape[-1][0]) - t['entry_time']).total_seconds() / 60:.0f}m",
+            "Exit reason": "—" if is_open else t["exit_reason"].replace(" (60 min)", "").replace(" (-30%)", ""),
             "P&L pts": f"{pts:+.2f}", "P&L %": f"{100 * pts / t['entry_ltp']:+.1f}%",
             "₹ / lot": f"{pts * LOT:+,.0f}",
             "Result": ("● OPEN" if is_open else "✔ PROFIT" if pts > 0 else "✘ LOSS"),
@@ -559,8 +561,8 @@ def dashboard():
     kpi(k[1], "ATM strike", fmt_int(atm))
     kpi(k[2], "PCR · OI", f"{s['pcr_oi']:.2f}", "> 1 put-heavy")
     kpi(k[3], "PCR · Volume", f"{s['pcr_vol']:.2f}")
-    kpi(k[4], "Resistance", fmt_int(s["resistance"]), "max call OI above spot")
-    kpi(k[5], "Support", fmt_int(s["support"]), "max put OI below spot")
+    kpi(k[4], "Resistance", fmt_int(s["resistance"]), "nearest call OI wall above")
+    kpi(k[5], "Support", fmt_int(s["support"]), "nearest put OI wall below")
     bias_c = GREEN if bias > 0.1 else RED if bias < -0.1 else MUTED
     k[6].markdown(
         f"<div class='kpi'><div class='lbl'>Options flow bias</div>"
@@ -571,7 +573,7 @@ def dashboard():
     # --- Hero cards ----------------------------------------------------------
     buys, sells = top(df, "BUY", 10), top(df, "SELL", 10)
     result, engine = run_engine(wide, {**meta, "flow_bias": bias_label})
-    final_panel(result, live)
+    final_panel(result, live, bias_label)
     pnl_panel(engine)
 
     st.markdown("<div class='section'>Right now</div>", unsafe_allow_html=True)
@@ -716,7 +718,8 @@ Each contract counts in proportion to its hot score.
 
 **🎯 Final call** is a confirmation engine. It gives a call only when every stage passes:
 1. **Regime**: Uptrend, Downtrend or Range, from the open, where Nifty sits in the day's range and the 10-minute slope.
-2. **Levels**: support = biggest put-OI strike below spot; resistance = biggest call-OI strike above spot.
+2. **Levels**: support = the nearest significant put-OI wall below spot, resistance = the nearest significant call-OI
+   wall above it: the biggest OI strike within 300 pts, if it holds at least half of that side's biggest OI (else the biggest).
 3. **OI at levels**: over the last 10 min, are writers adding there (defending the level) or covering/unwinding
    (the level giving way)? A change of 2% or more counts.
 4. **Price**: one of four setups:

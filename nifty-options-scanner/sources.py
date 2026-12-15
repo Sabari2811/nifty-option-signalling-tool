@@ -30,6 +30,8 @@ import time
 import pandas as pd
 import requests
 
+_IST = ZoneInfo("Asia/Kolkata")  # data times are shown in Indian market time
+
 COLUMNS = ["type", "strike", "expiry", "ltp", "chg", "pchg", "volume", "oi", "oi_chg",
            "iv", "buy_qty", "sell_qty", "bid_qty", "ask_qty"]
 
@@ -130,7 +132,7 @@ class NSESource:
                 })
         df = pd.DataFrame(rows, columns=COLUMNS)
         meta = {"spot": spot, "expiries": exps, "expiry": expiry, "source": "NSE",
-                "timestamp": rec.get("timestamp") or dt.datetime.now().strftime("%d-%b-%Y %H:%M:%S")}
+                "timestamp": rec.get("timestamp") or dt.datetime.now(_IST).strftime("%d-%b-%Y %H:%M:%S")}
         return df, meta
 
 
@@ -213,7 +215,7 @@ class KiteSource:
         df = pd.DataFrame(rows, columns=COLUMNS)
         meta = {"spot": spot, "spot_prev": spot_prev, "spot_open": ohlc.get("open"), "spot_high": ohlc.get("high"),
                 "spot_low": ohlc.get("low"), "expiries": exps, "expiry": expiry, "source": "Zerodha Kite",
-                "timestamp": dt.datetime.now().strftime("%d-%b-%Y %H:%M:%S")}
+                "timestamp": dt.datetime.now(_IST).strftime("%d-%b-%Y %H:%M:%S")}
         return df, meta
 
 
@@ -263,7 +265,7 @@ class DemoSource:
         df = pd.DataFrame(rows, columns=COLUMNS)
         meta = {"spot": round(self.spot, 2), "spot_prev": round(self.spot / 1.006, 2), "expiries": exps,
                 "expiry": expiry, "source": "Demo",
-                "timestamp": dt.datetime.now().strftime("%d-%b-%Y %H:%M:%S")}
+                "timestamp": dt.datetime.now(_IST).strftime("%d-%b-%Y %H:%M:%S")}
         return df, meta
 
 
@@ -458,5 +460,5 @@ class IndMoneySource:
 
         meta = {"spot": spot, "spot_prev": spot_prev, "spot_open": day.get("open"), "spot_high": day.get("high"),
                 "spot_low": day.get("low"), "expiries": exps, "expiry": expiry, "source": "INDmoney",
-                "timestamp": dt.datetime.now().strftime("%d-%b-%Y %H:%M:%S")}
+                "timestamp": dt.datetime.now(_IST).strftime("%d-%b-%Y %H:%M:%S")}
         return df, meta

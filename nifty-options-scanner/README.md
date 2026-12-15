@@ -73,7 +73,8 @@ History builds up in the browser session while the market is open and auto-refre
 
 The Final call is a confirmation engine. It gives a call only when every stage passes:
 1. **Regime**: Uptrend, Downtrend or Range, from the open, where Nifty sits in the day's range and the 10-minute slope.
-2. **Levels**: support = biggest put-OI strike below spot; resistance = biggest call-OI strike above spot.
+2. **Levels**: support = the nearest significant put-OI wall below spot, resistance = the nearest significant call-OI
+   wall above it: the biggest OI strike within 300 pts, if it holds at least half of that side's biggest OI (else the biggest).
 3. **OI at levels**: over the last 10 min, are writers adding there (defending the level) or covering/unwinding
    (the level giving way)? A change of 2% or more counts.
 4. **Price**: one of four setups:

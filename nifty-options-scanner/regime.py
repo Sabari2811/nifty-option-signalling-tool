@@ -3,7 +3,8 @@ confirm, and only then give a call. Once given, the call is held until its stop 
 
 Stages (all must pass, for the same setup, for CONFIRM_MIN consecutive updates):
   1. Regime     Uptrend / Downtrend / Range, from the day's open, position in the day's range and the recent slope.
-  2. Levels     Support = biggest put-OI strike below spot. Resistance = biggest call-OI strike above spot.
+  2. Levels     Support / resistance = the nearest significant put / call OI wall below / above spot
+                (analytics.oi_walls: biggest OI within 300 pts if it holds half the side's biggest OI).
   3. OI action  What changed at the level over the last RECENT_MIN minutes:
                 writers adding (defending it), or short covering / long unwinding (it is giving way).
   4. Price      Bounce off support, rejection at resistance, or a break through a level.
@@ -35,6 +36,7 @@ from collections import deque
 import numpy as np
 import pandas as pd
 
+from analytics import oi_walls
 from greeks import delta as option_delta
 from timing import IST
 
@@ -91,16 +93,7 @@ class Engine:
     # ------------------------------------------------------------------ helpers
     @staticmethod
     def _levels(chain, spot):
-        ce = chain[(chain["type"] == "CE") & (chain["strike"] > spot)]
-        pe = chain[(chain["type"] == "PE") & (chain["strike"] < spot)]
-        r = float(ce.loc[ce["oi"].idxmax(), "strike"]) if len(ce) else None
-        s = float(pe.loc[pe["oi"].idxmax(), "strike"]) if len(pe) else None
-        r2 = ce[ce["strike"] > r] if r else ce.iloc[0:0]
-        s2 = pe[pe["strike"] < s] if s else pe.iloc[0:0]
-        return {"R": r, "S": s,
-                "R2": float(r2.loc[r2["oi"].idxmax(), "strike"]) if len(r2) else None,
-                "S2": float(s2.loc[s2["oi"].idxmax(), "strike"]) if len(s2) else None,
-                "R_oi": float(ce["oi"].max()) if len(ce) else 0, "S_oi": float(pe["oi"].max()) if len(pe) else 0}
+        return oi_walls(chain, spot)
 
     @staticmethod
     def _oi_pct(now_oi, then_oi, key):

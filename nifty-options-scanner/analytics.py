@@ -95,16 +95,46 @@ def analyze(df: pd.DataFrame, spot: float, strikes_each_side: int = 15,
     return df.sort_values("hot_score", ascending=False).reset_index(drop=True)
 
 
+WALL_RANGE = 300      # support / resistance: look for an OI wall within this many points of spot first
+WALL_SHARE = 0.5      # ...and use it if it holds at least this share of the side's biggest OI
+
+
+def _wall(side: pd.DataFrame, spot: float) -> float | None:
+    """Nearest significant OI wall: the biggest OI strike within WALL_RANGE of spot, if it holds at least
+    WALL_SHARE of the biggest OI on that side; otherwise the biggest OI strike at any distance."""
+    if side.empty or not side["oi"].max() > 0:
+        return None
+    near = side[(side["strike"] - spot).abs() <= WALL_RANGE]
+    if len(near) and near["oi"].max() >= WALL_SHARE * side["oi"].max():
+        return float(near.loc[near["oi"].idxmax(), "strike"])
+    return float(side.loc[side["oi"].idxmax(), "strike"])
+
+
+def oi_walls(df: pd.DataFrame, spot: float) -> dict:
+    """Resistance R (call OI above spot), support S (put OI below spot), and the next walls beyond them."""
+    ce = df[(df["type"] == "CE") & (df["strike"] > spot)]
+    pe = df[(df["type"] == "PE") & (df["strike"] < spot)]
+    r, s = _wall(ce, spot), _wall(pe, spot)
+    r2 = ce[ce["strike"] > r] if r else ce.iloc[0:0]
+    s2 = pe[pe["strike"] < s] if s else pe.iloc[0:0]
+    return {"R": r, "S": s,
+            "R2": float(r2.loc[r2["oi"].idxmax(), "strike"]) if len(r2) and r2["oi"].max() > 0 else None,
+            "S2": float(s2.loc[s2["oi"].idxmax(), "strike"]) if len(s2) and s2["oi"].max() > 0 else None,
+            "R_oi": float(ce["oi"].max()) if len(ce) else 0, "S_oi": float(pe["oi"].max()) if len(pe) else 0}
+
+
 def summary(df: pd.DataFrame, spot: float | None = None) -> dict:
-    """Chain-wide numbers for the header. Resistance = biggest call OI above spot, support = biggest put OI
-    below spot (the same rule the Final call engine uses)."""
+    """Chain-wide numbers for the header. Support and resistance use the same rule as the Final call engine
+    (oi_walls: the nearest significant OI wall below / above spot)."""
     ce, pe = df[df["type"] == "CE"], df[df["type"] == "PE"]
     pcr_oi = pe["oi"].sum() / ce["oi"].sum() if ce["oi"].sum() else np.nan
     pcr_vol = pe["volume"].sum() / ce["volume"].sum() if ce["volume"].sum() else np.nan
-    ce_r = ce[ce["strike"] > spot] if spot else ce
-    pe_s = pe[pe["strike"] < spot] if spot else pe
-    max_pain_ce = ce_r.loc[ce_r["oi"].idxmax(), "strike"] if not ce_r.empty else None  # resistance
-    max_pain_pe = pe_s.loc[pe_s["oi"].idxmax(), "strike"] if not pe_s.empty else None  # support
+    if spot:
+        w = oi_walls(df, spot)
+        max_pain_ce, max_pain_pe = w["R"], w["S"]
+    else:
+        max_pain_ce = ce.loc[ce["oi"].idxmax(), "strike"] if not ce.empty else None
+        max_pain_pe = pe.loc[pe["oi"].idxmax(), "strike"] if not pe.empty else None
     return {
         "pcr_oi": pcr_oi, "pcr_vol": pcr_vol,
         "resistance": max_pain_ce, "support": max_pain_pe,

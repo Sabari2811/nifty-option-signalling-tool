@@ -136,6 +136,11 @@ def _log_close(out: Path, a: dict):
     print(f"  CLOSE {a['contract']} {a['entry_ltp']}→{a['exit_ltp']} {pts:+.2f} pts ({a['exit_reason']})", flush=True)
 
 
+def _opt_levels(c: dict) -> str:
+    return (f"; option target {c['target_ltp']:.2f} / stop {c['stop_ltp']:.2f}, delta {c['delta']:.2f}"
+            if "stop_ltp" in c else "")
+
+
 def run_regime(args):
     """Paper-trade the confirmation engine: buy the first ITM option on each confirmed call, exit on its stop/target."""
     out = Path(args.out); out.mkdir(exist_ok=True)
@@ -170,7 +175,7 @@ def run_regime(args):
                     c = eng.active
                     print(f"{t:%H:%M:%S} SURGE {sr['events'][-1]['kind']}: {sr['events'][-1]['text']}\n"
                           f"  OPEN  BUY {c['contract']} @ {c['entry_ltp']} ({c['setup']}, stop {c['stop']:.0f}, "
-                          f"target {c['target'] or 0:.0f})", flush=True)
+                          f"target {c['target'] or 0:.0f}{_opt_levels(c)})", flush=True)
             if not slow_due:
                 r = None
             else:
@@ -194,7 +199,7 @@ def run_regime(args):
                                  "contract": c.get("contract"), "stages": r["stages"]})
         if r["verdict"] == "NEW CALL":
             print(f"  OPEN  BUY {c['contract']} @ {c['entry_ltp']} ({c['setup']}, stop {c['stop']:.0f}, "
-                  f"target {c['target'] or 0:.0f})")
+                  f"target {c['target'] or 0:.0f}{_opt_levels(c)})")
         for a in eng.closed[seen:]:
             _log_close(out, a)
         seen = len(eng.closed)

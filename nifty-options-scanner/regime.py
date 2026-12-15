@@ -18,9 +18,13 @@ Setups:
                     in a Range call writers must also be moving in there                         -> BUY PE
 
 The call is the first in-the-money strike (one strike below ATM for calls, above ATM for puts).
-Exits: Nifty stop, target, premium stop (option down PREMIUM_STOP_PCT%), time stop (TIME_STOP_MIN) or 15:20.
-Stop and target are Nifty levels: the level that made the setup (stop) and the next OI wall (target),
-the target capped at TARGET_RR x the risk so it stays reachable.
+Stop and target (delta-based):
+  Risk (Nifty pts)   from entry to just beyond the level that made the setup, at least MIN_STOP_PTS.
+  Move (Nifty pts)   to the next OI wall, at most TARGET_RR x the risk; the call is skipped if the
+                     wall is closer than MIN_RR x the risk.
+  Option target      entry price + delta x move     (delta solved from the option's price, greeks.py)
+  Option stop        entry price - delta x risk     (1:3 when the wall is far enough)
+Exits: option target or stop (or Nifty reaching the target / stop level), time stop (TIME_STOP_MIN) or 15:20.
 """
 from __future__ import annotations
 
@@ -30,6 +34,7 @@ from collections import deque
 import numpy as np
 import pandas as pd
 
+from greeks import delta as option_delta
 from timing import IST
 
 LOT = 65                  # NSE Nifty lot size (units per lot), for ₹ P&L
@@ -39,8 +44,11 @@ OI_MOVE_PCT = 2.0         # OI change at a level counts as adding/covering beyon
 START = dt.time(9, 30)    # opening range first
 LAST_ENTRY = dt.time(15, 0)
 SQUARE_OFF = dt.time(15, 20)
-TARGET_RR = 1.5          # target at most this many times the risk (entry to stop) away
-PREMIUM_STOP_PCT = 30     # exit if the option loses this % of its entry price
+TARGET_RR = 3.0           # target at most this many times the risk away (1:3)
+MIN_RR = 2.0              # skip a call whose next OI wall gives less than 1:2
+MIN_STOP_PTS = 25         # stop at least this many Nifty points from entry, so noise doesn't hit it
+DEFAULT_DELTA = 0.55      # used only if delta can't be worked out from the option's price
+PREMIUM_STOP_PCT = 30     # older calls (opened before delta stops) exit if the option loses this %
 TIME_STOP_MIN = 60        # exit if neither stop nor target is hit within this many minutes
 MIN_GAP_SEC = 30          # several dashboards sharing one engine: ignore updates closer together than this
 
@@ -236,19 +244,46 @@ class Engine:
         atm = float(strikes[np.abs(strikes - spot).argmin()])
         k = atm - step if bull else atm + step   # ITM call is below ATM, ITM put is above
         key = f"{typ}:{int(k)}"
+        entry = float(ltp.get(key, np.nan))
+        plan = self.plan(bull, k, spot, entry, setup[1], setup[2], self._expiry(chain), at)
+        if "skip" in plan:
+            stages.append(("fail", "Reward", plan["skip"]))
+            return {"verdict": "WAIT", "stages": stages, "spot": spot, "regime": regime, "levels": lv}
         self.active = {"setup": name, "type": typ, "strike": k, "key": key, "contract": f"NIFTY {int(k)} {typ}",
-                       "entry_time": at, "entry_spot": spot, "entry_ltp": float(ltp.get(key, np.nan)),
-                       "opt_ltp": float(ltp.get(key, np.nan)), "stop": setup[1], "wall": setup[2],
-                       "target": self.cap_target(bull, spot, setup[1], setup[2]), "capped": True,
-                       "regime": regime, "bull": bull}
+                       "entry_time": at, "entry_spot": spot, "entry_ltp": entry, "opt_ltp": entry,
+                       **plan, "regime": regime, "bull": bull}
         self.setup, self.setup_count = None, 0
         return {"verdict": "NEW CALL", "call": self.active, "stages": stages, "spot": spot}
 
     # ------------------------------------------------------------------ open-trade management
     @staticmethod
-    def cap_target(bull: bool, entry_spot: float, stop: float, wall: float | None) -> float:
-        """Target = the next OI wall, but no further than TARGET_RR x the risk (entry to stop)."""
-        cap = entry_spot + (1 if bull else -1) * TARGET_RR * abs(entry_spot - stop)
+    def _expiry(chain: pd.DataFrame) -> str:
+        return str(chain["expiry"].iloc[0]) if "expiry" in chain and len(chain) else ""
+
+    @staticmethod
+    def plan(bull: bool, strike: float, spot: float, entry_ltp: float, level_stop: float, wall: float | None,
+             expiry: str, at: dt.datetime) -> dict:
+        """Stop and target for a new call, in Nifty points and in option price (via delta).
+        Returns {"skip": reason} when the next OI wall is too close for at least 1:MIN_RR."""
+        sign = 1 if bull else -1
+        risk = max(abs(spot - level_stop), MIN_STOP_PTS)
+        cap = TARGET_RR * risk
+        room = (wall - spot) * sign if wall else None
+        move = min(room, cap) if room and room > 0 else cap
+        if move < MIN_RR * risk:
+            return {"skip": f"next OI wall {wall:,.0f} is only {move:.0f} pts away for {risk:.0f} pts of risk "
+                            f"(needs 1:{MIN_RR:g})"}
+        d = option_delta(bull, spot, strike, entry_ltp, expiry, at) if entry_ltp == entry_ltp else None
+        dl = d if d else DEFAULT_DELTA
+        return {"stop": round(spot - sign * risk, 2), "target": round(spot + sign * move, 2), "wall": wall,
+                "delta": round(dl, 2), "delta_est": d is None, "risk_pts": round(risk, 1),
+                "move_pts": round(move, 1), "target_ltp": round(entry_ltp + dl * move, 2),
+                "stop_ltp": round(max(entry_ltp - dl * risk, 0.05), 2), "capped": True}
+
+    @staticmethod
+    def cap_target(bull: bool, entry_spot: float, stop: float, wall: float | None, rr: float = 1.5) -> float:
+        """Older calls: target = the next OI wall, but no further than rr x the risk (entry to stop)."""
+        cap = entry_spot + (1 if bull else -1) * rr * abs(entry_spot - stop)
         if not wall:
             return round(cap, 2)
         return round(min(wall, cap) if bull else max(wall, cap), 2)
@@ -267,9 +302,14 @@ class Engine:
         bull = a.get("bull", a["setup"] in BULL_SETUPS)
         hit_stop = spot <= a["stop"] if bull else spot >= a["stop"]
         hit_tgt = a["target"] and (spot >= a["target"] if bull else spot <= a["target"])
-        prem_stop = a["opt_ltp"] <= a["entry_ltp"] * (1 - PREMIUM_STOP_PCT / 100)
         timed_out = at - a["entry_time"] >= dt.timedelta(minutes=TIME_STOP_MIN)
-        reason = ("Nifty stop" if hit_stop else "target" if hit_tgt else
+        if "stop_ltp" in a:   # delta-based: the option's own price decides first
+            opt_stop, opt_tgt, prem_stop = a["opt_ltp"] <= a["stop_ltp"], a["opt_ltp"] >= a["target_ltp"], False
+        else:                 # older call: Nifty levels plus the premium stop
+            opt_stop, opt_tgt = False, False
+            prem_stop = a["opt_ltp"] <= a["entry_ltp"] * (1 - PREMIUM_STOP_PCT / 100)
+        reason = ("option stop" if opt_stop else "target" if opt_tgt else
+                  "Nifty stop" if hit_stop else "target" if hit_tgt else
                   f"premium stop (-{PREMIUM_STOP_PCT}%)" if prem_stop else
                   f"time stop ({TIME_STOP_MIN} min)" if timed_out else
                   "square-off" if at.time() >= SQUARE_OFF else None)
@@ -291,13 +331,15 @@ class Engine:
         at = at or dt.datetime.now(IST)
         if self.active or not (START <= at.time() < LAST_ENTRY) or np.isnan(call["entry_ltp"]):
             return False
-        target = call["target"]
-        if target is None:  # next OI wall in the move's direction
+        wall = call["target"]
+        if wall is None:  # next OI wall in the move's direction
             lv = self._levels(chain, call["entry_spot"])
-            target = lv["R"] if call["bull"] else lv["S"]
-        self.active = {**call, "wall": target, "capped": True, "entry_time": at, "opt_ltp": call["entry_ltp"],
-                       "target": self.cap_target(call["bull"], call["entry_spot"], call["stop"], target),
-                       "regime": "Surge"}
+            wall = lv["R"] if call["bull"] else lv["S"]
+        plan = self.plan(call["bull"], call["strike"], call["entry_spot"], call["entry_ltp"], call["stop"], wall,
+                         self._expiry(chain), at)
+        if "skip" in plan:
+            return False
+        self.active = {**call, **plan, "entry_time": at, "opt_ltp": call["entry_ltp"], "regime": "Surge"}
         self.setup, self.setup_count = None, 0
         return True
 

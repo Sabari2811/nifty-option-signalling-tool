@@ -14,7 +14,7 @@ import streamlit as st
 from analytics import analyze, market_bias, summary, top
 from datetime import timedelta as _td
 from surge import POLL_SEC, SurgeDetector
-from regime import CONFIRM_MIN, LOT, TARGET_RR, PREMIUM_STOP_PCT, TIME_STOP_MIN, Engine
+from regime import CONFIRM_MIN, LOT, PREMIUM_STOP_PCT, TIME_STOP_MIN, Engine
 import pickle
 import threading
 from pathlib import Path
@@ -239,17 +239,28 @@ def final_panel(r: dict, live: bool):
         f"<div class='verdict'>BUY {call['contract']}</div>"
         f"<div class='price'>Entry ₹{call['entry_ltp']:,.2f} · now ₹{call['opt_ltp']:,.2f} "
         f"<span style='color:{pc}'><b>{pnl:+.2f}</b> ({100 * pnl / call['entry_ltp']:+.1f}%)</span></div>"
-        f"<ul><li>Stop: Nifty {'below' if bull else 'above'} <b>{call['stop']:,.0f}</b></li>"
-        f"<li>Target: Nifty at <b>{tgt}</b>"
-        + (f" (capped at {TARGET_RR:g}× risk; OI wall {call['wall']:,.0f})"
-           if call.get("wall") and call["target"] and abs(call["wall"] - call["target"]) > 1 else "")
-        + "</li>"
-        f"<li>Premium stop: option at or below <b>₹{call['entry_ltp'] * (1 - PREMIUM_STOP_PCT / 100):,.2f}</b> "
-        f"(−{PREMIUM_STOP_PCT}%)</li>"
+        + (_delta_lines(call, bull, tgt) if "stop_ltp" in call else
+           f"<ul><li>Stop: Nifty {'below' if bull else 'above'} <b>{call['stop']:,.0f}</b></li>"
+           f"<li>Target: Nifty at <b>{tgt}</b>"
+           + (f" (OI wall {call['wall']:,.0f})"
+              if call.get("wall") and call["target"] and abs(call["wall"] - call["target"]) > 1 else "")
+           + "</li>"
+           f"<li>Premium stop: option at or below <b>₹{call['entry_ltp'] * (1 - PREMIUM_STOP_PCT / 100):,.2f}</b> "
+           f"(−{PREMIUM_STOP_PCT}%)</li>") +
         f"<li>Time stop: <b>{call['entry_time'] + _td(minutes=TIME_STOP_MIN):%H:%M}</b> "
         f"({TIME_STOP_MIN} min after entry)</li>"
         "</ul></div>",
         unsafe_allow_html=True)
+
+
+def _delta_lines(call, bull, tgt) -> str:
+    gain, loss = call["target_ltp"] - call["entry_ltp"], call["entry_ltp"] - call["stop_ltp"]
+    d = f"Δ {call['delta']:.2f}" + (" (estimated)" if call.get("delta_est") else "")
+    wall = (f"; OI wall {call['wall']:,.0f}" if call.get("wall") and abs(call["wall"] - call["target"]) > 1 else "")
+    return (f"<ul><li>Target: option at <b>₹{call['target_ltp']:,.2f}</b> (+{gain:.2f} = {d} × "
+            f"{call['move_pts']:.0f} Nifty pts to {tgt}{wall})</li>"
+            f"<li>Stop: option at <b>₹{call['stop_ltp']:,.2f}</b> (−{loss:.2f} = {d} × {call['risk_pts']:.0f} pts; "
+            f"Nifty {'below' if bull else 'above'} {call['stop']:,.0f}) · reward 1:{gain / loss:.1f}</li>")
 
 
 STATE_DIR = Path(__file__).parent / ".state"
@@ -281,7 +292,7 @@ def pnl_panel(eng: Engine):
     """Live P&L: the open trade, today's closed trades, and totals (per lot of LOT units)."""
     st.markdown("<div class='section'>💰 Live P&L · Final call trades today</div>"
                 f"<div class='hint'>Buying 1 lot ({LOT} units) at each call's entry price; exits at the "
-                "option's price when a stop, target, premium stop, time stop or 15:20 hits. "
+                "option's price when its stop, target, time stop or 15:20 hits. "
                 "No brokerage, taxes or slippage.</div>", unsafe_allow_html=True)
     closed = eng.closed
     a = eng.active
@@ -703,8 +714,10 @@ Each contract counts in proportion to its hot score.
 5. **Hold**: the same setup for 3 updates in a row. No calls before 9:30 or after 15:00.
 
 The call is the first in-the-money strike (one below ATM for a call, one above for a put). It is closed at the first of:
-the Nifty stop (the level that made the setup), the target (the next OI wall, capped at 1.5× the risk), a premium stop (option down 30%),
-a time stop (60 min) or 15:20. **💰 Live P&L** lists every trade taken today with entry, exit, result and ₹ per lot.
+the option target, the option stop, Nifty reaching the target or stop level, a time stop (60 min) or 15:20.
+Stop and target are delta-based: risk = Nifty points from entry to just beyond the setup's level (at least 25),
+move = points to the next OI wall (at most 3× the risk; the call is skipped below 1:2). Delta is worked out from
+the option's own price, then option target = entry + delta × move and option stop = entry − delta × risk. **💰 Live P&L** lists every trade taken today with entry, exit, result and ₹ per lot.
 
 **⚡ Surge watch** (every 10 s during market hours) catches sudden bursts:
 - **Armed** when Nifty moves 25+ pts (or the first ITM option 8%+) within about a minute *and* options volume runs

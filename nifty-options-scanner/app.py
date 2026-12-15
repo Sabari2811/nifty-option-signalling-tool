@@ -13,7 +13,7 @@ import streamlit as st
 
 from analytics import analyze, market_bias, summary, top
 from regime import CONFIRM_MIN, Engine
-from sources import DemoSource, IndMoneySource, KiteSource, NSESource
+from sources import default_expiry, DemoSource, IndMoneySource, KiteSource, NSESource
 from timing import History, enrich, market_open
 
 st.set_page_config(page_title="Nifty Options Hot-Scanner", page_icon="🔥", layout="wide",
@@ -409,7 +409,9 @@ except Exception as e:  # noqa: BLE001
                 "use a broker source, or switch to Demo data.")
     st.stop()
 
-expiry = head_r.selectbox("Expiry", expiries, index=0, label_visibility="collapsed")
+expiry = head_r.selectbox("Expiry", expiries, index=expiries.index(default_expiry(expiries)),
+                          label_visibility="collapsed",
+                          help="On expiry day the next expiry is selected: the expiring contract loses value fast.")
 
 
 @st.fragment(run_every=refresh or None)

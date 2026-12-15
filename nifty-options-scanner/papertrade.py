@@ -23,7 +23,7 @@ import pandas as pd
 
 from analytics import analyze, market_bias, summary
 from decision import final_call
-from sources import DemoSource, IndMoneySource
+from sources import DemoSource, IndMoneySource, default_expiry
 from regime import Engine
 from timing import IST, History, enrich, market_open
 import pickle
@@ -42,7 +42,7 @@ def log(out: Path, name: str, rec: dict):
 
 
 def step(src, history: History, window: int) -> tuple[dict, pd.DataFrame, dict]:
-    raw, meta = src.fetch()
+    raw, meta = src.fetch(default_expiry(src.expiries()))
     full = analyze(raw, meta["spot"], STRIKES_EACH_SIDE)
     df = analyze(raw, meta["spot"], STRIKES_EACH_SIDE, itm_only=True)
     history.add(df)
@@ -141,7 +141,7 @@ def run_regime(args):
             time.sleep(30)
             continue
         try:
-            raw, meta = src.fetch()
+            raw, meta = src.fetch(default_expiry(src.expiries()))
             chain = analyze(raw, meta["spot"], 20)
             r = eng.update(chain, meta, t)
         except Exception as e:  # noqa: BLE001

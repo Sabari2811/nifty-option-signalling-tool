@@ -22,6 +22,7 @@ plus a `meta` dict with: spot, expiries, expiry, source, timestamp.
 from __future__ import annotations
 
 import datetime as dt
+from zoneinfo import ZoneInfo
 import math
 import random
 import time
@@ -34,6 +35,17 @@ COLUMNS = ["type", "strike", "expiry", "ltp", "chg", "pchg", "volume", "oi", "oi
 
 
 # --------------------------------------------------------------------------- NSE
+
+def default_expiry(expiries: list[str], today: dt.date | None = None) -> str | None:
+    """Nearest expiry, except on expiry day itself: then the next one (time decay makes the expiring
+    contract a poor buy). Expiries are "%d-%b-%Y" strings, nearest first."""
+    if not expiries:
+        return None
+    today = today or dt.datetime.now(ZoneInfo("Asia/Kolkata")).date()
+    first = dt.datetime.strptime(expiries[0], "%d-%b-%Y").date()
+    return expiries[1] if first == today and len(expiries) > 1 else expiries[0]
+
+
 class NSESource:
     """NSE India public option-chain JSON (same data as nseindia.com/option-chain).
 

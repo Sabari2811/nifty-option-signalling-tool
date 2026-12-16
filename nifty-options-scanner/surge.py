@@ -100,7 +100,7 @@ class SurgeDetector:
                 bull = f["dir"] == "down"
                 out["action"] = self._call("Trap fade", bull, atm, step, snap, at, spot,
                                            stop=f["extreme"] + (0.2 * step if not bull else -0.2 * step),
-                                           target=f["start"])
+                                           target=f["start"], level=f["level"])
                 self._log(at, "FADE", f["dir"], f["level"], "price fell back through the level")
 
         # ---- classify an armed surge
@@ -117,7 +117,7 @@ class SurgeDetector:
                     bull = s["dir"] == "up"
                     out["action"] = self._call("Surge breakout" if bull else "Surge breakdown", bull, atm, step,
                                                snap, at, spot, stop=s["level"] + (-0.5 if bull else 0.5) * step,
-                                               target=None)
+                                               target=None, level=s["level"])
                     out["status"] = "CONFIRMED"
                     return out
                 if score <= -3:
@@ -216,13 +216,13 @@ class SurgeDetector:
                 score -= 1; why.append(f"{w} IV jumped {j:+.0f}% (panic buying)")
         return score, why
 
-    def _call(self, name, bull, atm, step, snap, at, spot, stop, target):
+    def _call(self, name, bull, atm, step, snap, at, spot, stop, target, level=None):
         typ = "CE" if bull else "PE"
         k = atm - step if bull else atm + step
         key = _key(typ, k)
         return {"setup": name, "type": typ, "strike": k, "key": key, "contract": f"NIFTY {int(k)} {typ}",
                 "entry_ltp": float(snap.get(key, (np.nan,))[0]), "entry_spot": spot, "stop": stop,
-                "target": target, "bull": bull}
+                "target": target, "bull": bull, "level": level}
 
     def _log(self, at, kind, d, level, txt):
         if kind in ("CONFIRMED", "TRAP", "FIZZLED"):

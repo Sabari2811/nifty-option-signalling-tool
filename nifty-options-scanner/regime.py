@@ -27,6 +27,11 @@ Stop and target (delta-based):
   Option target      entry price + delta x move     (delta solved from the option's price, greeks.py)
   Option stop        entry price - delta x risk     (1:3 when the wall is far enough)
 Exits: option target or stop (or Nifty reaching the target / stop level), time stop (TIME_STOP_MIN) or 15:20.
+Trailing stop: at +TRAIL_BE_R x the risk the option stop moves to entry; at +1R it locks +0.5R; beyond that
+it trails 1R behind the best option price.
+Thesis watch (every update while in a trade): exit early if the reason for the trade breaks: price back across
+the setup's level for 2 updates, the regime turns against the trade, writers flip at the level, or the opposite
+setup appears. It only exits; a new trade still has to pass all five stages.
 """
 from __future__ import annotations
 
@@ -50,6 +55,8 @@ SQUARE_OFF = dt.time(15, 20)
 TARGET_RR = 3.0           # target at most this many times the risk away (1:3)
 MIN_RR = 2.0              # skip a call whose next OI wall gives less than 1:2
 MIN_STOP_PTS = 25         # stop at least this many Nifty points from entry, so noise doesn't hit it
+TRAIL_BE_R = 0.5          # trailing stop: move the option stop to entry once the trade is up this many R
+RECLAIM_UPDATES = 2       # thesis watch: price back across the setup's level for this many updates in a row
 DEFAULT_DELTA = 0.55      # used only if delta can't be worked out from the option's price
 PREMIUM_STOP_PCT = 30     # older calls (opened before delta stops) exit if the option loses this %
 TIME_STOP_MIN = 60        # exit if neither stop nor target is hit within this many minutes
@@ -129,9 +136,9 @@ class Engine:
         ltp = chain.set_index(chain["type"] + ":" + chain["strike"].astype(int).astype(str))["ltp"]
         stages = []
 
-        # ---- manage an open call first: it is held until stop / target / square-off
-        if self._manage(at, spot, ltp):
-            return {"verdict": "IN TRADE", "call": self.active, "stages": [], "spot": spot}
+        # ---- manage an open call first: stops, target, time stop, square-off. If it stays open, the stages
+        # below are still worked out so the thesis watch can check the reason for the trade.
+        in_trade = self._manage(at, spot, ltp)
 
         # ---- 1. regime
         o = meta.get("spot_open") or self.tape[0][1]
@@ -184,10 +191,10 @@ class Engine:
         if then_oi is not None and R and S:
             if (regime in ("Uptrend", "Range") and 0 <= spot - S <= near and (put_S or 0) >= OI_MOVE_PCT
                     and (call_S or 0) < OI_MOVE_PCT and rising):
-                cands.append(("Support bounce", S - 0.5 * step, R))
+                cands.append(("Support bounce", S - 0.5 * step, R, S))
             if (regime in ("Downtrend", "Range") and 0 <= R - spot <= near and (call_R or 0) >= OI_MOVE_PCT
                     and (put_R or 0) < OI_MOVE_PCT and falling):
-                cands.append(("Resistance reject", R + 0.5 * step, S))
+                cands.append(("Resistance reject", R + 0.5 * step, S, R))
             # Breaks are allowed in a trend or a range. In a range the OI evidence must come from both sides:
             # the defenders leaving the level AND the other side's writers taking it over.
             now_oi = self.tape[-1][2]
@@ -198,7 +205,8 @@ class Engine:
                 covering = c is not None and c <= -OI_MOVE_PCT
                 taken_over = p is not None and p >= OI_MOVE_PCT
                 if covering and (regime == "Uptrend" or taken_over):
-                    cands.append(("Breakout", prev_lv["R"] - 0.5 * step, lv["R"] if R and R > prev_lv["R"] else lv["R2"]))
+                    cands.append(("Breakout", prev_lv["R"] - 0.5 * step,
+                                  lv["R"] if R and R > prev_lv["R"] else lv["R2"], prev_lv["R"]))
             if prev_lv and prev_lv["S"] and regime in ("Downtrend", "Range") and spot < prev_lv["S"] - 0.2 * step:
                 k = int(prev_lv["S"])
                 p = self._oi_pct(now_oi, then_oi, f"PE:{k}")   # put writers exiting at old support
@@ -206,7 +214,10 @@ class Engine:
                 unwinding = p is not None and p <= -OI_MOVE_PCT
                 taken_over = c is not None and c >= OI_MOVE_PCT
                 if unwinding and (regime == "Downtrend" or taken_over):
-                    cands.append(("Breakdown", prev_lv["S"] + 0.5 * step, lv["S"] if S and S < prev_lv["S"] else lv["S2"]))
+                    cands.append(("Breakdown", prev_lv["S"] + 0.5 * step,
+                                  lv["S"] if S and S < prev_lv["S"] else lv["S2"], prev_lv["S"]))
+        if in_trade:
+            return self._thesis(at, spot, regime, lv, then_oi, cands, stages)
         sides = {c[0] in BULL_SETUPS for c in cands}
         setup = cands[0] if len(sides) == 1 else None
         where = (f"{spot - S:+.0f} from support, {spot - R:+.0f} from resistance" if R and S else "")
@@ -253,7 +264,7 @@ class Engine:
             return {"verdict": "WAIT", "stages": stages, "spot": spot, "regime": regime, "levels": lv}
         self.active = {"setup": name, "type": typ, "strike": k, "key": key, "contract": f"NIFTY {int(k)} {typ}",
                        "entry_time": at, "entry_spot": spot, "entry_ltp": entry, "opt_ltp": entry,
-                       **plan, "regime": regime, "bull": bull}
+                       **plan, "regime": regime, "entry_regime": regime, "level": setup[3], "bull": bull}
         self.setup, self.setup_count = None, 0
         return {"verdict": "NEW CALL", "call": self.active, "stages": stages, "spot": spot}
 
@@ -280,7 +291,8 @@ class Engine:
         return {"stop": round(spot - sign * risk, 2), "target": round(spot + sign * move, 2), "wall": wall,
                 "delta": round(dl, 2), "delta_est": d is None, "risk_pts": round(risk, 1),
                 "move_pts": round(move, 1), "target_ltp": round(entry_ltp + dl * move, 2),
-                "stop_ltp": round(max(entry_ltp - dl * risk, 0.05), 2), "capped": True}
+                "stop_ltp": round(max(entry_ltp - dl * risk, 0.05), 2), "capped": True,
+                "risk_ltp": round(min(dl * risk, entry_ltp - 0.05), 2), "best_ltp": entry_ltp}
 
     @staticmethod
     def cap_target(bull: bool, entry_spot: float, stop: float, wall: float | None, rr: float = 1.5) -> float:
@@ -306,11 +318,14 @@ class Engine:
         hit_tgt = a["target"] and (spot >= a["target"] if bull else spot <= a["target"])
         timed_out = at - a["entry_time"] >= dt.timedelta(minutes=TIME_STOP_MIN)
         if "stop_ltp" in a:   # delta-based: the option's own price decides first
+            self._trail(a)
             opt_stop, opt_tgt, prem_stop = a["opt_ltp"] <= a["stop_ltp"], a["opt_ltp"] >= a["target_ltp"], False
         else:                 # older call: Nifty levels plus the premium stop
             opt_stop, opt_tgt = False, False
             prem_stop = a["opt_ltp"] <= a["entry_ltp"] * (1 - PREMIUM_STOP_PCT / 100)
-        reason = ("option stop" if opt_stop else "target" if opt_tgt else
+        trailed = a.get("stop_ltp", 0) >= a["entry_ltp"]
+        reason = (("trailing stop" if a["stop_ltp"] > a["entry_ltp"] else "breakeven stop") if opt_stop and trailed
+                  else "option stop" if opt_stop else "target" if opt_tgt else
                   "Nifty stop" if hit_stop else "target" if hit_tgt else
                   f"premium stop (-{PREMIUM_STOP_PCT}%)" if prem_stop else
                   f"time stop ({TIME_STOP_MIN} min)" if timed_out else
@@ -321,6 +336,61 @@ class Engine:
             self.active = None
             return False
         return True
+
+    @staticmethod
+    def _trail(a: dict):
+        """Trailing stop on the option price: entry at +TRAIL_BE_R x risk, entry + 0.5R at +1R, then 1R behind
+        the best price. The stop only ever moves up."""
+        r = a.get("risk_ltp") or (a["entry_ltp"] - a["stop_ltp"])
+        if not r or r <= 0 or a["opt_ltp"] != a["opt_ltp"]:
+            return
+        a["best_ltp"] = max(a.get("best_ltp", a["entry_ltp"]), a["opt_ltp"])
+        gain = a["best_ltp"] - a["entry_ltp"]
+        new = None
+        if gain >= r:
+            new = max(a["entry_ltp"] + 0.5 * r, a["best_ltp"] - r)
+        elif gain >= TRAIL_BE_R * r:
+            new = a["entry_ltp"]
+        if new is not None and new > a["stop_ltp"]:
+            a["stop_ltp"] = round(new, 2)
+
+    def _thesis(self, at, spot, regime, lv, then_oi, cands, stages) -> dict:
+        """While in a trade: is the reason for it still true? Close early if not."""
+        a = self.active
+        bull = a.get("bull", a["setup"] in BULL_SETUPS)
+        broken = []
+        L = a.get("level")
+        if L:
+            back = spot < L if bull else spot > L
+            a["reclaim_n"] = a.get("reclaim_n", 0) + 1 if back else 0
+            if a["reclaim_n"] >= RECLAIM_UPDATES:
+                broken.append(f"price back {'below' if bull else 'above'} {L:,.0f} for {a['reclaim_n']} updates")
+        against = "Downtrend" if bull else "Uptrend"
+        if regime == against and a.get("entry_regime") != against:
+            broken.append(f"regime turned {regime}")
+        if L and then_oi is not None:
+            now_oi = self.tape[-1][2]
+            c = self._oi_pct(now_oi, then_oi, f"CE:{int(L)}")
+            p = self._oi_pct(now_oi, then_oi, f"PE:{int(L)}")
+            if bull and ((c or 0) >= OI_MOVE_PCT or (p or 0) <= -OI_MOVE_PCT):
+                broken.append(f"writers flipped at {L:,.0f} (calls {c or 0:+.1f}%, puts {p or 0:+.1f}%)")
+            if not bull and ((p or 0) >= OI_MOVE_PCT or (c or 0) <= -OI_MOVE_PCT):
+                broken.append(f"writers flipped at {L:,.0f} (puts {p or 0:+.1f}%, calls {c or 0:+.1f}%)")
+        opp = [c[0] for c in cands if (c[0] in BULL_SETUPS) != bull]
+        if opp:
+            broken.append(f"opposite setup: {opp[0]}")
+        if broken:
+            why = "; ".join(broken)
+            a.update(exit_time=at, exit_spot=spot, exit_ltp=a["opt_ltp"], exit_reason=f"thesis broken: {broken[0]}")
+            self.closed.append(a)
+            self.active = None
+            self.setup, self.setup_count = None, 0
+            stages.append(("fail", "Thesis", f"closed {a['contract']} early: {why}"))
+            return {"verdict": "WAIT", "stages": stages, "spot": spot, "regime": regime, "levels": lv,
+                    "closed": a}
+        stages.append(("ok", "Thesis", f"holding: {a['setup']} still valid"
+                                       + (f" ({spot - L:+.0f} from {L:,.0f})" if L else "")))
+        return {"verdict": "IN TRADE", "call": a, "stages": stages, "spot": spot, "regime": regime, "levels": lv}
 
     def manage(self, chain: pd.DataFrame, meta: dict, at: dt.datetime | None = None) -> bool:
         """Fast path (every few seconds): only check the open call's stops and target."""
@@ -344,7 +414,8 @@ class Engine:
                          self._expiry(chain), at)
         if "skip" in plan:
             return False
-        self.active = {**call, **plan, "entry_time": at, "opt_ltp": call["entry_ltp"], "regime": "Surge"}
+        self.active = {**call, **plan, "entry_time": at, "opt_ltp": call["entry_ltp"], "regime": "Surge",
+                       "entry_regime": (getattr(self, "last", None) or {}).get("regime")}
         self.setup, self.setup_count = None, 0
         return True
 

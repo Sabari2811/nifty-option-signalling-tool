@@ -89,6 +89,9 @@ The Final call is a confirmation engine. It gives a call only when every stage p
 
 The call is the first in-the-money strike (one below ATM for a call, one above for a put). It is closed at the first of:
 the option target, the option stop, Nifty reaching the target or stop level, a time stop (60 min) or 15:20.
+The option stop trails: to entry once the trade is up 0.5× the risk, +0.5× risk locked at 1×, then 1× risk behind
+the best price. A thesis watch closes the trade early if the reason for it breaks: price back across the setup's
+level for 2 updates, the regime turning against it, writers flipping at the level, or the opposite setup appearing.
 Stop and target are delta-based: risk = Nifty points from entry to just beyond the setup's level (at least 25),
 move = points to the next OI wall (at most 3× the risk; the call is skipped below 1:2). Delta is worked out from
 the option's own price, then option target = entry + delta × move and option stop = entry − delta × risk.

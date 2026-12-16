@@ -257,13 +257,22 @@ def final_panel(r: dict, live: bool, flow: str | None = None):
 
 
 def _delta_lines(call, bull, tgt) -> str:
-    gain, loss = call["target_ltp"] - call["entry_ltp"], call["entry_ltp"] - call["stop_ltp"]
+    gain = call["target_ltp"] - call["entry_ltp"]
+    risk = call.get("risk_ltp") or (call["entry_ltp"] - call["stop_ltp"])
     d = f"Δ {call['delta']:.2f}" + (" (estimated)" if call.get("delta_est") else "")
     wall = (f"; OI wall {call['wall']:,.0f}" if call.get("wall") and abs(call["wall"] - call["target"]) > 1 else "")
+    lock = call["stop_ltp"] - call["entry_ltp"]
+    if lock >= 0:   # trailing stop has moved up
+        stop = (f"<li>Stop: option at <b>₹{call['stop_ltp']:,.2f}</b> "
+                f"(<span style='color:{GREEN}'>{'breakeven' if lock < 0.01 else f'trailing, locks +{lock:.2f}'}"
+                f"</span>; best ₹{call.get('best_ltp', call['opt_ltp']):,.2f}) · "
+                f"Nifty {'below' if bull else 'above'} {call['stop']:,.0f}</li>")
+    else:
+        stop = (f"<li>Stop: option at <b>₹{call['stop_ltp']:,.2f}</b> (−{-lock:.2f} = {d} × {call['risk_pts']:.0f} pts; "
+                f"Nifty {'below' if bull else 'above'} {call['stop']:,.0f}) · reward 1:{gain / risk:.1f} · "
+                f"moves to entry at +{0.5 * risk:.2f}</li>")
     return (f"<ul><li>Target: option at <b>₹{call['target_ltp']:,.2f}</b> (+{gain:.2f} = {d} × "
-            f"{call['move_pts']:.0f} Nifty pts to {tgt}{wall})</li>"
-            f"<li>Stop: option at <b>₹{call['stop_ltp']:,.2f}</b> (−{loss:.2f} = {d} × {call['risk_pts']:.0f} pts; "
-            f"Nifty {'below' if bull else 'above'} {call['stop']:,.0f}) · reward 1:{gain / loss:.1f}</li>")
+            f"{call['move_pts']:.0f} Nifty pts to {tgt}{wall})</li>" + stop)
 
 
 def _tgt_cell(t) -> str:
@@ -734,6 +743,9 @@ Each contract counts in proportion to its hot score.
 
 The call is the first in-the-money strike (one below ATM for a call, one above for a put). It is closed at the first of:
 the option target, the option stop, Nifty reaching the target or stop level, a time stop (60 min) or 15:20.
+The option stop trails: to entry once the trade is up 0.5× the risk, +0.5× risk locked at 1×, then 1× risk behind
+the best price. A thesis watch closes the trade early if the reason for it breaks: price back across the setup's
+level for 2 updates, the regime turning against it, writers flipping at the level, or the opposite setup appearing.
 Stop and target are delta-based: risk = Nifty points from entry to just beyond the setup's level (at least 25),
 move = points to the next OI wall (at most 3× the risk; the call is skipped below 1:2). Delta is worked out from
 the option's own price, then option target = entry + delta × move and option stop = entry − delta × risk. **💰 Live P&L** lists every trade taken today with entry, exit, result and ₹ per lot.

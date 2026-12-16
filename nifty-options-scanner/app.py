@@ -733,11 +733,13 @@ Each contract counts in proportion to its hot score.
    (the level giving way)? A change of 2% or more counts.
 4. **Price**: one of four setups:
    - *Support bounce* (Uptrend/Range): near support, put writers adding, price bouncing → **BUY CE**
-   - *Breakout* (Uptrend or Range): above the earlier resistance while call writers cover there → **BUY CE**.
+   - *Breakout* (Uptrend or Range): above a recent resistance while call writers cover there → **BUY CE**.
      In a Range, put writers must also be moving in at that strike.
    - *Resistance reject* (Downtrend/Range): near resistance, call writers adding, price falling → **BUY PE**
-   - *Breakdown* (Downtrend or Range): below the earlier support while put writers exit there → **BUY PE**.
+   - *Breakdown* (Downtrend or Range): below a recent support while put writers exit there → **BUY PE**.
      In a Range, call writers must also be moving in at that strike.
+   - A broken support or resistance stays on watch for 20 minutes after it was last the level, so a break
+     whose writers take a few minutes to leave is still caught (the Levels line shows *watching broken support …*).
 5. **Hold**: the same setup for 3 updates in a row. No calls before 9:30 or after 15:00, and none against a
    strong options flow: no PE call while the flow bias is Strongly bullish, no CE call while it is Strongly bearish.
 

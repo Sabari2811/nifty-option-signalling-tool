@@ -13,11 +13,13 @@ Stages (all must pass, for the same setup, for CONFIRM_MIN consecutive updates):
 
 Setups:
   Support bounce    (Uptrend or Range) near support, put writers adding there, price bouncing      -> BUY CE
-  Breakout          (Uptrend or Range) above the earlier resistance, call writers covering there;
+  Breakout          (Uptrend or Range) above a recent resistance, call writers covering there;
                     in a Range put writers must also be moving in there                          -> BUY CE
   Resistance reject (Downtrend or Range) near resistance, call writers adding there, price falling -> BUY PE
-  Breakdown         (Downtrend or Range) below the earlier support, put writers exiting there;
+  Breakdown         (Downtrend or Range) below a recent support, put writers exiting there;
                     in a Range call writers must also be moving in there                         -> BUY PE
+  Broken levels stay on watch for BREAK_WATCH_MIN after they were last the support / resistance, so a break
+  whose writers take a few minutes to leave is still caught after the level display moves to the next wall.
 
 The call is the first in-the-money strike (one strike below ATM for calls, above ATM for puts).
 Stop and target (delta-based):
@@ -60,6 +62,7 @@ RECLAIM_UPDATES = 2       # thesis watch: price back across the setup's level fo
 DEFAULT_DELTA = 0.55      # used only if delta can't be worked out from the option's price
 PREMIUM_STOP_PCT = 30     # older calls (opened before delta stops) exit if the option loses this %
 TIME_STOP_MIN = 60        # exit if neither stop nor target is hit within this many minutes
+BREAK_WATCH_MIN = 20      # a support / resistance stays on watch for a break this long after it was last the level
 MIN_GAP_SEC = 30          # several dashboards sharing one engine: ignore updates closer together than this
 
 BULL_SETUPS = {"Support bounce", "Breakout"}
@@ -164,12 +167,14 @@ class Engine:
         # ---- 2. levels
         lv = self._levels(chain, spot)
         R, S = lv["R"], lv["S"]
+        broken_S, broken_R = self._watch_levels(at, spot, step, lv)
         stages.append(("ok" if R and S else "fail", "Levels",
-                       f"Support {S:,.0f} · Resistance {R:,.0f}" if R and S else "no OI walls found"))
+                       (f"Support {S:,.0f} · Resistance {R:,.0f}" if R and S else "no OI walls found")
+                       + (f" · watching broken support {broken_S:,.0f}" if broken_S else "")
+                       + (f" · watching broken resistance {broken_R:,.0f}" if broken_R else "")))
 
         # ---- 3. OI action at the levels
         then_oi = then[2] if then else None
-        prev_lv = self._levels_from(then, chain) if then else None
         oi = {k: self._oi_pct(self.tape[-1][2], then_oi, k) for k in
               (f"PE:{int(S)}" if S else "", f"CE:{int(S)}" if S else "", f"CE:{int(R)}" if R else "",
                f"PE:{int(R)}" if R else "")}
@@ -198,24 +203,24 @@ class Engine:
             # Breaks are allowed in a trend or a range. In a range the OI evidence must come from both sides:
             # the defenders leaving the level AND the other side's writers taking it over.
             now_oi = self.tape[-1][2]
-            if prev_lv and prev_lv["R"] and regime in ("Uptrend", "Range") and spot > prev_lv["R"] + 0.2 * step:
-                k = int(prev_lv["R"])
+            if broken_R and regime in ("Uptrend", "Range"):
+                k = int(broken_R)
                 c = self._oi_pct(now_oi, then_oi, f"CE:{k}")   # call writers covering at old resistance
                 p = self._oi_pct(now_oi, then_oi, f"PE:{k}")   # put writers moving in: old resistance -> support
                 covering = c is not None and c <= -OI_MOVE_PCT
                 taken_over = p is not None and p >= OI_MOVE_PCT
                 if covering and (regime == "Uptrend" or taken_over):
-                    cands.append(("Breakout", prev_lv["R"] - 0.5 * step,
-                                  lv["R"] if R and R > prev_lv["R"] else lv["R2"], prev_lv["R"]))
-            if prev_lv and prev_lv["S"] and regime in ("Downtrend", "Range") and spot < prev_lv["S"] - 0.2 * step:
-                k = int(prev_lv["S"])
+                    cands.append(("Breakout", broken_R - 0.5 * step,
+                                  lv["R"] if R and R > broken_R else lv["R2"], broken_R))
+            if broken_S and regime in ("Downtrend", "Range"):
+                k = int(broken_S)
                 p = self._oi_pct(now_oi, then_oi, f"PE:{k}")   # put writers exiting at old support
                 c = self._oi_pct(now_oi, then_oi, f"CE:{k}")   # call writers moving in: old support -> resistance
                 unwinding = p is not None and p <= -OI_MOVE_PCT
                 taken_over = c is not None and c >= OI_MOVE_PCT
                 if unwinding and (regime == "Downtrend" or taken_over):
-                    cands.append(("Breakdown", prev_lv["S"] + 0.5 * step,
-                                  lv["S"] if S and S < prev_lv["S"] else lv["S2"], prev_lv["S"]))
+                    cands.append(("Breakdown", broken_S + 0.5 * step,
+                                  lv["S"] if S and S < broken_S else lv["S2"], broken_S))
         if in_trade:
             return self._thesis(at, spot, regime, lv, then_oi, cands, stages)
         sides = {c[0] in BULL_SETUPS for c in cands}
@@ -423,9 +428,17 @@ class Engine:
         """After a trap: no calls in the spike's direction until block['until']."""
         self.block = block
 
-    def _levels_from(self, snap, chain):
-        """Levels as they were at an earlier tape entry (OI then, same strikes)."""
-        t, s, oi = snap
-        old = chain[["type", "strike"]].copy()
-        old["oi"] = (old["type"] + ":" + old["strike"].astype(int).astype(str)).map(oi)
-        return self._levels(old.dropna(), s)
+    def _watch_levels(self, at, spot, step, lv):
+        """Remember each support / resistance with the last time it was the level. Return the nearest one that
+        spot has broken (by 0.2 step) and that was the level within BREAK_WATCH_MIN: (support, resistance)."""
+        seen = getattr(self, "seen_levels", None)
+        if seen is None:
+            seen = self.seen_levels = {"S": {}, "R": {}}
+        for side in ("S", "R"):
+            if lv.get(side):
+                seen[side][float(lv[side])] = at
+            for k in [k for k, t in seen[side].items() if at - t > dt.timedelta(minutes=BREAK_WATCH_MIN)]:
+                del seen[side][k]
+        below = [k for k in seen["S"] if spot < k - 0.2 * step]
+        above = [k for k in seen["R"] if spot > k + 0.2 * step]
+        return (max(below) if below else None), (min(above) if above else None)

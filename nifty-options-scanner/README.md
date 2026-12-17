@@ -88,6 +88,11 @@ The Final call is a confirmation engine. It gives a call only when every stage p
      whose writers take a few minutes to leave is still caught (the Levels line shows *watching broken support …*).
 5. **Hold**: the same setup for 3 updates in a row. No calls before 9:30 or after 15:00, and none against a
    strong options flow: no PE call while the flow bias is Strongly bullish, no CE call while it is Strongly bearish.
+6. **Buyers** (Support bounce and Resistance reject only): proof that buyers are stepping in, not just writers
+   defending. For a bounce (a reject is the mirror): Nifty's low in the last 10 min came within 15 pts of support;
+   a higher low formed after the first push; the CE to buy shows long buildup over 5 min (premium and OI both up),
+   bids at least 1.5x asks and volume at least the day's pace; and the first ITM PE is unwinding (premium and OI
+   both down). Call writing only contests a support when call OI rises while the call premium is not rising.
 
 The call is the first in-the-money strike (one below ATM for a call, one above for a put). It is closed at the first of:
 the option target, the option stop, Nifty reaching the target or stop level, a time stop (60 min) or 15:20.

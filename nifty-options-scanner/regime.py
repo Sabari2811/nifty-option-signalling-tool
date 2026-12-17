@@ -10,6 +10,13 @@ Stages (all must pass, for the same setup, for CONFIRM_MIN consecutive updates):
   4. Price      Bounce off support, rejection at resistance, or a break through a level.
   5. Hold       The same setup for CONFIRM_MIN updates in a row, and not against a strong options flow
                 (no PE call while the flow bias is Strongly bullish, no CE call while it is Strongly bearish).
+  6. Buyers     Bounce and reject only: proof that buyers are actually stepping in, not just writers defending.
+                Support bounce (mirror for Resistance reject):
+                  - tested:  Nifty's low in the last TEST_WINDOW_MIN came within TEST_PTS of the level
+                  - higher low: a pullback after the first push held above that low, and price is rising again
+                  - option bought: premium and OI both up over BUYER_WINDOW_MIN (long buildup),
+                    pending buy orders >= BOOK_RATIO x sell orders, volume pace >= VOL_PACE x the day's pace
+                  - other side: the ITM put's premium and OI both down (put buyers getting out)
 
 Setups:
   Support bounce    (Uptrend or Range) near support, put writers adding there, price bouncing      -> BUY CE
@@ -62,6 +69,14 @@ RECLAIM_UPDATES = 2       # thesis watch: price back across the setup's level fo
 DEFAULT_DELTA = 0.55      # used only if delta can't be worked out from the option's price
 PREMIUM_STOP_PCT = 30     # older calls (opened before delta stops) exit if the option loses this %
 TIME_STOP_MIN = 60        # exit if neither stop nor target is hit within this many minutes
+TEST_PTS = 15             # buyers check: the bounce / reject low / high must come this close to the level
+TEST_WINDOW_MIN = 10      # ...within this many minutes
+STRUCT_WINDOW_MIN = 15    # higher low / lower high looked for within this many minutes
+PULLBACK_PTS = 5          # a pullback / higher low must be at least this many points
+BUYER_WINDOW_MIN = 5      # option premium / OI / volume change measured over this many minutes
+BOOK_RATIO = 1.5          # pending buy qty / sell qty on the option to buy
+VOL_PACE = 1.0            # recent volume per minute vs the day's average per minute
+MARKET_OPEN = dt.time(9, 15)
 BREAK_WATCH_MIN = 20      # a support / resistance stays on watch for a break this long after it was last the level
 MIN_GAP_SEC = 30          # several dashboards sharing one engine: ignore updates closer together than this
 
@@ -88,6 +103,13 @@ class Engine:
         self.tape.append((at, spot, oi))
         while self.tape and at - self.tape[0][0] > dt.timedelta(minutes=90):
             self.tape.popleft()
+        cols = [c for c in ("ltp", "volume", "buy_qty", "sell_qty") if c in chain.columns]
+        opt = getattr(self, "opt_tape", None)
+        if opt is None:
+            opt = self.opt_tape = deque()
+        opt.append((at, chain.set_index(chain["type"] + ":" + chain["strike"].astype(int).astype(str))[cols]))
+        while opt and at - opt[0][0] > dt.timedelta(minutes=30):
+            opt.popleft()
 
     def _ago(self, at, minutes):
         """Tape entry closest to `minutes` ago, if at least 60% of that history exists."""
@@ -194,11 +216,15 @@ class Engine:
         falling = len(last5) >= 3 and spot < hi5 - 0.3 * step and spot <= last5[-2]
         cands = []
         if then_oi is not None and R and S:
+            # a level is contested only by real writing on the other side: OI up while that premium is not rising
+            # (OI up with the premium rising is buyers coming in, which the Buyers check wants to see)
+            call_S_writing = (call_S or 0) >= OI_MOVE_PCT and (self._prem_pct(at, f"CE:{int(S)}", RECENT_MIN) or 0) <= 0
+            put_R_writing = (put_R or 0) >= OI_MOVE_PCT and (self._prem_pct(at, f"PE:{int(R)}", RECENT_MIN) or 0) <= 0
             if (regime in ("Uptrend", "Range") and 0 <= spot - S <= near and (put_S or 0) >= OI_MOVE_PCT
-                    and (call_S or 0) < OI_MOVE_PCT and rising):
+                    and not call_S_writing and rising):
                 cands.append(("Support bounce", S - 0.5 * step, R, S))
             if (regime in ("Downtrend", "Range") and 0 <= R - spot <= near and (call_R or 0) >= OI_MOVE_PCT
-                    and (put_R or 0) < OI_MOVE_PCT and falling):
+                    and not put_R_writing and falling):
                 cands.append(("Resistance reject", R + 0.5 * step, S, R))
             # Breaks are allowed in a trend or a range. In a range the OI evidence must come from both sides:
             # the defenders leaving the level AND the other side's writers taking it over.
@@ -263,6 +289,11 @@ class Engine:
         k = atm - step if bull else atm + step   # ITM call is below ATM, ITM put is above
         key = f"{typ}:{int(k)}"
         entry = float(ltp.get(key, np.nan))
+        if name in ("Support bounce", "Resistance reject"):
+            ok, why = self._buyers(at, bull, setup[3], k, step, strikes, spot)
+            stages.append(("ok" if ok else "fail", "Buyers", why))
+            if not ok:
+                return {"verdict": "WAIT", "stages": stages, "spot": spot, "regime": regime, "levels": lv}
         plan = self.plan(bull, k, spot, entry, setup[1], setup[2], self._expiry(chain), at)
         if "skip" in plan:
             stages.append(("fail", "Reward", plan["skip"]))
@@ -427,6 +458,100 @@ class Engine:
     def set_block(self, block: dict):
         """After a trap: no calls in the spike's direction until block['until']."""
         self.block = block
+
+    def _opt_ago(self, at, minutes):
+        opt = getattr(self, "opt_tape", None)
+        if not opt or len(opt) < 2:
+            return None
+        target = at - dt.timedelta(minutes=minutes)
+        snap = min(opt, key=lambda s: abs((s[0] - target).total_seconds()))
+        return snap if (at - snap[0]).total_seconds() >= 0.6 * minutes * 60 else None
+
+    def _prem_pct(self, at, key, minutes):
+        """% change in an option's premium over `minutes`, or None."""
+        opt, then = getattr(self, "opt_tape", None), self._opt_ago(at, minutes)
+        if not opt or then is None or key not in opt[-1][1].index or key not in then[1].index:
+            return None
+        a, b = opt[-1][1].loc[key, "ltp"], then[1].loc[key, "ltp"]
+        return 100 * (a - b) / b if b else None
+
+    def _structure(self, at, bull, level, step):
+        """(tested, structure) texts and pass flags for a bounce (bull) or a reject (bear)."""
+        pts = [(t, s) for t, s, _ in self.tape if at - t <= dt.timedelta(minutes=STRUCT_WINDOW_MIN)]
+        sign = 1 if bull else -1                     # work in "bull space": flip prices for a reject
+        seq = [sign * s for _, s in pts]
+        recent = [sign * s for t, s in pts if at - t <= dt.timedelta(minutes=TEST_WINDOW_MIN)]
+        lvl = sign * level
+        low = min(recent) if recent else None
+        tested = low is not None and low - lvl <= TEST_PTS and lvl - low <= 0.5 * step
+        t_txt = (f"{'low' if bull else 'high'} {sign * low:,.0f} is {abs(low - lvl):.0f} pts from {level:,.0f}"
+                 if low is not None else "no data")
+        i = int(np.argmin(seq)) if seq else 0
+        after = seq[i + 1:]
+        ok_struct, s_txt = False, f"no {'higher low' if bull else 'lower high'} yet"
+        if len(after) >= 3:
+            peak, pull = -np.inf, None             # first push up, then a pullback of PULLBACK_PTS or more
+            for v in after[:-1]:
+                if pull is None:
+                    peak = max(peak, v)
+                    if peak - v >= PULLBACK_PTS:
+                        pull = v
+                else:
+                    pull = min(pull, v)
+            if pull is not None and pull >= seq[i] + PULLBACK_PTS and after[-1] > pull:
+                ok_struct = True
+                s_txt = (f"{'higher low' if bull else 'lower high'} {sign * pull:,.0f} "
+                         f"(vs {sign * seq[i]:,.0f})")
+        return tested, t_txt, ok_struct, s_txt
+
+    def _flow(self, at, key):
+        """Premium %, OI %, book ratio, volume pace for one option over BUYER_WINDOW_MIN."""
+        opt = getattr(self, "opt_tape", None)
+        then = self._opt_ago(at, BUYER_WINDOW_MIN)
+        oi_then = self._ago(at, BUYER_WINDOW_MIN)
+        if not opt or then is None or oi_then is None or key not in opt[-1][1].index or key not in then[1].index:
+            return None
+        now, old = opt[-1][1].loc[key], then[1].loc[key]
+        p = 100 * (now["ltp"] - old["ltp"]) / old["ltp"] if old["ltp"] else 0.0
+        o = self._oi_pct(self.tape[-1][2], oi_then[2], key) or 0.0
+        book = (now["buy_qty"] / now["sell_qty"]) if "buy_qty" in now and now.get("sell_qty") else float("nan")
+        mins = (at - then[0]).total_seconds() / 60
+        day_mins = max(1.0, (at - at.replace(hour=MARKET_OPEN.hour, minute=MARKET_OPEN.minute, second=0,
+                                             microsecond=0)).total_seconds() / 60)
+        pace = float("nan")
+        if "volume" in now and now["volume"] and mins > 0:
+            pace = ((now["volume"] - old["volume"]) / mins) / (now["volume"] / day_mins)
+        return p, o, book, pace
+
+    def _buyers(self, at, bull, level, k, step, strikes, spot):
+        """Buyer confirmation for a bounce (bull) or reject (bear). Returns (passed, explanation)."""
+        tested, t_txt, ok_struct, s_txt = self._structure(at, bull, level, step)
+        typ, other = ("CE", "PE") if bull else ("PE", "CE")
+        atm = float(strikes[np.abs(strikes - spot).argmin()])
+        ok_k = atm + step if bull else atm - step      # first ITM strike of the other type
+        mine = self._flow(at, f"{typ}:{int(k)}")
+        theirs = self._flow(at, f"{other}:{int(ok_k)}")
+        parts, ok = [], True
+        def tick(flag, text):
+            nonlocal ok
+            ok = ok and bool(flag)
+            parts.append(f"{text} {'✓' if flag else '✗'}")
+        tick(tested, f"tested ({t_txt})")
+        tick(ok_struct, s_txt)
+        if mine is None:
+            tick(False, f"{typ} {int(k)}: collecting {BUYER_WINDOW_MIN} min of data")
+        else:
+            p, o, book, pace = mine
+            tick(p > 0 and o > 0, f"{typ} {int(k)} premium {p:+.1f}% OI {o:+.1f}% (long buildup)")
+            tick(book >= BOOK_RATIO, f"bids {book:.1f}x asks")
+            tick(pace >= VOL_PACE, f"volume {pace:.1f}x day pace")
+        if theirs is None:
+            tick(False, f"{other} {int(ok_k)}: collecting data")
+        else:
+            p, o, _, _ = theirs
+            tick(p < 0 and o < 0, f"{other} {int(ok_k)} premium {p:+.1f}% OI {o:+.1f}% "
+                                  f"({'put' if bull else 'call'} buyers leaving)")
+        return ok, " · ".join(parts)
 
     def _watch_levels(self, at, spot, step, lv):
         """Remember each support / resistance with the last time it was the level. Return the nearest one that

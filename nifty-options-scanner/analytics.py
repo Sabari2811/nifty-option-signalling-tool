@@ -99,14 +99,16 @@ WALL_RANGE = 300      # support / resistance: look for an OI wall within this ma
 WALL_SHARE = 0.5      # ...and use it if it holds at least this share of the side's biggest OI
 
 
-def _wall(side: pd.DataFrame, spot: float) -> float | None:
-    """Nearest significant OI wall: the biggest OI strike within WALL_RANGE of spot, if it holds at least
-    WALL_SHARE of the biggest OI on that side; otherwise the biggest OI strike at any distance."""
+def _wall(side: pd.DataFrame, spot: float, ref: float) -> float | None:
+    """Nearest significant OI wall: the strike closest to spot, within WALL_RANGE, whose OI is at least
+    WALL_SHARE of `ref` (the biggest OI of that option type anywhere in the chain, so a wall that has just
+    been broken still sets the bar); otherwise the biggest OI strike at any distance."""
     if side.empty or not side["oi"].max() > 0:
         return None
-    near = side[(side["strike"] - spot).abs() <= WALL_RANGE]
-    if len(near) and near["oi"].max() >= WALL_SHARE * side["oi"].max():
-        return float(near.loc[near["oi"].idxmax(), "strike"])
+    dist = (side["strike"] - spot).abs()
+    strong = side[(dist <= WALL_RANGE) & (side["oi"] >= WALL_SHARE * max(ref, side["oi"].max()))]
+    if len(strong):
+        return float(strong.loc[(strong["strike"] - spot).abs().idxmin(), "strike"])
     return float(side.loc[side["oi"].idxmax(), "strike"])
 
 
@@ -114,7 +116,8 @@ def oi_walls(df: pd.DataFrame, spot: float) -> dict:
     """Resistance R (call OI above spot), support S (put OI below spot), and the next walls beyond them."""
     ce = df[(df["type"] == "CE") & (df["strike"] > spot)]
     pe = df[(df["type"] == "PE") & (df["strike"] < spot)]
-    r, s = _wall(ce, spot), _wall(pe, spot)
+    r = _wall(ce, spot, df.loc[df["type"] == "CE", "oi"].max())
+    s = _wall(pe, spot, df.loc[df["type"] == "PE", "oi"].max())
     r2 = ce[ce["strike"] > r] if r else ce.iloc[0:0]
     s2 = pe[pe["strike"] < s] if s else pe.iloc[0:0]
     return {"R": r, "S": s,

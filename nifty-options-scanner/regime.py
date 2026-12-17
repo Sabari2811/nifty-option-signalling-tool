@@ -4,7 +4,7 @@ confirm, and only then give a call. Once given, the call is held until its stop 
 Stages (all must pass, for the same setup, for CONFIRM_MIN consecutive updates):
   1. Regime     Uptrend / Downtrend / Range, from the day's open, position in the day's range and the recent slope.
   2. Levels     Support / resistance = the nearest significant put / call OI wall below / above spot
-                (analytics.oi_walls: biggest OI within 300 pts if it holds half the side's biggest OI).
+                (analytics.oi_walls: closest strike within 300 pts holding at least half the side's biggest OI).
   3. OI action  What changed at the level over the last RECENT_MIN minutes:
                 writers adding (defending it), or short covering / long unwinding (it is giving way).
   4. Price      Bounce off support, rejection at resistance, or a break through a level.

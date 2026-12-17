@@ -84,10 +84,15 @@ The Final call is a confirmation engine. It gives a call only when every stage p
    - *Resistance reject* (Downtrend/Range): near resistance, call writers adding, price falling → **BUY PE**
    - *Breakdown* (Downtrend or Range): below a recent support while put writers exit there → **BUY PE**.
      In a Range, call writers must also be moving in at that strike.
+   - *Reclaim* (any regime): a support that broke in the last 20 minutes is back under price, put writers are adding
+     there again and price is rising (a failed breakdown) → **BUY CE**. *Failed breakout* is the mirror → **BUY PE**.
+   - A level is kept while price is less than 10 points through it, so a small dip doesn't move support away.
    - A broken support or resistance stays on watch for 20 minutes after it was last the level, so a break
      whose writers take a few minutes to leave is still caught (the Levels line shows *watching broken support …*).
 5. **Hold**: the same setup for 3 updates in a row. No calls before 9:30 or after 15:00, and none against a
    strong options flow: no PE call while the flow bias is Strongly bullish, no CE call while it is Strongly bearish.
+   The flow for this filter is the last 30 minutes (since the open until 30 minutes of history exist), and a call
+   against it is still taken if the Buyers check below passes for it.
 6. **Buyers** (Support bounce and Resistance reject only): proof that buyers are stepping in, not just writers
    defending. For a bounce (a reject is the mirror): Nifty's low in the last 10 min came within 15 pts of support;
    a higher low formed after the first push; the CE to buy shows long buildup over 5 min (premium and OI both up),

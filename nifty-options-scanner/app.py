@@ -19,7 +19,7 @@ import pickle
 import threading
 from pathlib import Path
 from sources import default_expiry, DemoSource, IndMoneySource, KiteSource, NSESource
-from timing import History, enrich, market_open
+from timing import IST, History, enrich, market_open
 
 st.set_page_config(page_title="Nifty Options Hot-Scanner", page_icon="🔥", layout="wide",
                    initial_sidebar_state="expanded")
@@ -564,6 +564,12 @@ def dashboard():
     st.caption(f"Expiry {meta['expiry']} · data time {meta['timestamp']}"
                + (f" · auto-refresh {refresh}s" if refresh else " · auto-refresh off"))
 
+    result, engine = run_engine(wide, {**meta, "flow_bias": bias_label})
+    recent_flow = None
+    if live:
+        label, when = engine.flow_bias(dt.datetime.now(IST), wide, meta["spot"], bias_label)
+        recent_flow = label if when != "since the open" else None
+
     # --- KPI strip ---------------------------------------------------------
     k = st.columns([1.15, 0.9, 0.9, 0.9, 1, 1, 1.5])
     kpi(k[0], "Nifty spot", f"{meta['spot']:,.2f}" if meta["spot"] else "—")
@@ -576,13 +582,16 @@ def dashboard():
     k[6].markdown(
         f"<div class='kpi'><div class='lbl'>Options flow bias</div>"
         f"<div class='val' style='color:{bias_c}'>{bias_label}</div>"
-        f"<div class='biasbar'><div class='dot' style='left:{(bias + 1) * 50:.0f}%'></div></div></div>",
+        f"<div class='biasbar'><div class='dot' style='left:{(bias + 1) * 50:.0f}%'></div></div>"
+        + (f"<div class='sub'>Above: since the open. Last 30 min: <b style='color:"
+           f"{GREEN if 'ullish' in recent_flow else RED if 'earish' in recent_flow else MUTED}'>{recent_flow}</b>"
+           "</div>" if recent_flow else "")
+        + "</div>",
         unsafe_allow_html=True)
 
     # --- Hero cards ----------------------------------------------------------
     buys, sells = top(df, "BUY", 10), top(df, "SELL", 10)
-    result, engine = run_engine(wide, {**meta, "flow_bias": bias_label})
-    final_panel(result, live, bias_label)
+    final_panel(result, live, recent_flow or bias_label)
     pnl_panel(engine)
 
     st.markdown("<div class='section'>Right now</div>", unsafe_allow_html=True)
@@ -713,6 +722,7 @@ with st.expander("ℹ️ How the signals are calculated"):
 ≥ +0.25 → buyers in control, ≤ −0.25 → sellers in control.
 
 **Options flow bias** compares calls with puts: buyers in calls and sellers in puts is bullish; the reverse is bearish.
+The big label is since the open; the line under it is the last 30 minutes, which is what the Final call filter uses.
 Each contract counts in proportion to its hot score.
 
 **⏱️ Timing** answers "is it too late?":
@@ -738,10 +748,15 @@ Each contract counts in proportion to its hot score.
    - *Resistance reject* (Downtrend/Range): near resistance, call writers adding, price falling → **BUY PE**
    - *Breakdown* (Downtrend or Range): below a recent support while put writers exit there → **BUY PE**.
      In a Range, call writers must also be moving in at that strike.
+   - *Reclaim* (any regime): a support that broke in the last 20 minutes is back under price, put writers are adding
+     there again and price is rising (a failed breakdown) → **BUY CE**. *Failed breakout* is the mirror → **BUY PE**.
+   - A level is kept while price is less than 10 points through it, so a small dip doesn't move support away.
    - A broken support or resistance stays on watch for 20 minutes after it was last the level, so a break
      whose writers take a few minutes to leave is still caught (the Levels line shows *watching broken support …*).
 5. **Hold**: the same setup for 3 updates in a row. No calls before 9:30 or after 15:00, and none against a
    strong options flow: no PE call while the flow bias is Strongly bullish, no CE call while it is Strongly bearish.
+   The flow for this filter is the last 30 minutes (since the open until 30 minutes of history exist), and a call
+   against it is still taken if the Buyers check below passes for it.
 6. **Buyers** (Support bounce and Resistance reject only): proof that buyers are stepping in, not just writers
    defending. For a bounce (a reject is the mirror): Nifty's low in the last 10 min came within 15 pts of support;
    a higher low formed after the first push; the CE to buy shows long buildup over 5 min (premium and OI both up),

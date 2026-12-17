@@ -25,8 +25,17 @@ Setups:
   Resistance reject (Downtrend or Range) near resistance, call writers adding there, price falling -> BUY PE
   Breakdown         (Downtrend or Range) below a recent support, put writers exiting there;
                     in a Range call writers must also be moving in there                         -> BUY PE
+  Reclaim           (any regime) a support that broke in the last BREAK_WATCH_MIN is back under price, put
+                    writers adding there again, price rising: a failed breakdown                -> BUY CE
+  Failed breakout   (any regime) mirror: a broken resistance is back above price, call writers adding
+                    there again, price falling                                                   -> BUY PE
   Broken levels stay on watch for BREAK_WATCH_MIN after they were last the support / resistance, so a break
   whose writers take a few minutes to leave is still caught after the level display moves to the next wall.
+  A level is kept while price is less than 0.2 step through it, so a small dip doesn't move support away.
+Flow filter: the options-flow bias is worked out over the last FLOW_WINDOW_MIN (OI, premium and volume changes),
+  not since the open, so it turns when the market turns (the day's bias is used until that history exists).
+  A call against a strong flow is taken only if the Buyers check passes for it (the option flow itself shows
+  the turn); for breaks and reclaims that check uses the option-flow items only.
 
 The call is the first in-the-money strike (one strike below ATM for calls, above ATM for puts).
 Stop and target (delta-based):
@@ -80,7 +89,9 @@ MARKET_OPEN = dt.time(9, 15)
 BREAK_WATCH_MIN = 20      # a support / resistance stays on watch for a break this long after it was last the level
 MIN_GAP_SEC = 30          # several dashboards sharing one engine: ignore updates closer together than this
 
-BULL_SETUPS = {"Support bounce", "Breakout"}
+BULL_SETUPS = {"Support bounce", "Breakout", "Reclaim"}
+FLOW_WINDOW_MIN = 30      # options-flow bias for the filter: changes over this many minutes
+FLOW_STRIKES = 7          # ...over the 7 ITM calls and 7 ITM puts, as the dashboard
 
 
 def against_flow(bull: bool, flow_bias: str | None) -> bool:
@@ -108,7 +119,7 @@ class Engine:
         if opt is None:
             opt = self.opt_tape = deque()
         opt.append((at, chain.set_index(chain["type"] + ":" + chain["strike"].astype(int).astype(str))[cols]))
-        while opt and at - opt[0][0] > dt.timedelta(minutes=30):
+        while opt and at - opt[0][0] > dt.timedelta(minutes=FLOW_WINDOW_MIN + 10):
             opt.popleft()
 
     def _ago(self, at, minutes):
@@ -187,13 +198,22 @@ class Engine:
                                             f"at {pos:.0%} of day range, {slope:+.0f} pts in {RECENT_MIN} min"))
 
         # ---- 2. levels
-        lv = self._levels(chain, spot)
+        lv = dict(self._levels(chain, spot))
+        prev = getattr(self, "_lv_prev", None)
+        if prev and prev.get("S") and lv["S"] != prev["S"] and prev["S"] - 0.2 * step <= spot < prev["S"]:
+            lv["S2"], lv["S"] = lv["S"], prev["S"]          # a small dip through support doesn't move it away
+        if prev and prev.get("R") and lv["R"] != prev["R"] and prev["R"] < spot <= prev["R"] + 0.2 * step:
+            lv["R2"], lv["R"] = lv["R"], prev["R"]
+        self._lv_prev = lv
         R, S = lv["R"], lv["S"]
         broken_S, broken_R = self._watch_levels(at, spot, step, lv)
+        back_S, back_R = self._reclaims(at, spot, step)
         stages.append(("ok" if R and S else "fail", "Levels",
                        (f"Support {S:,.0f} · Resistance {R:,.0f}" if R and S else "no OI walls found")
                        + (f" · watching broken support {broken_S:,.0f}" if broken_S else "")
-                       + (f" · watching broken resistance {broken_R:,.0f}" if broken_R else "")))
+                       + (f" · watching broken resistance {broken_R:,.0f}" if broken_R else "")
+                       + (f" · {back_S[0]:,.0f} reclaimed" if back_S else "")
+                       + (f" · back below {back_R[0]:,.0f}" if back_R else "")))
 
         # ---- 3. OI action at the levels
         then_oi = then[2] if then else None
@@ -220,10 +240,10 @@ class Engine:
             # (OI up with the premium rising is buyers coming in, which the Buyers check wants to see)
             call_S_writing = (call_S or 0) >= OI_MOVE_PCT and (self._prem_pct(at, f"CE:{int(S)}", RECENT_MIN) or 0) <= 0
             put_R_writing = (put_R or 0) >= OI_MOVE_PCT and (self._prem_pct(at, f"PE:{int(R)}", RECENT_MIN) or 0) <= 0
-            if (regime in ("Uptrend", "Range") and 0 <= spot - S <= near and (put_S or 0) >= OI_MOVE_PCT
+            if (regime in ("Uptrend", "Range") and -0.2 * step <= spot - S <= near and (put_S or 0) >= OI_MOVE_PCT
                     and not call_S_writing and rising):
                 cands.append(("Support bounce", S - 0.5 * step, R, S))
-            if (regime in ("Downtrend", "Range") and 0 <= R - spot <= near and (call_R or 0) >= OI_MOVE_PCT
+            if (regime in ("Downtrend", "Range") and -0.2 * step <= R - spot <= near and (call_R or 0) >= OI_MOVE_PCT
                     and not put_R_writing and falling):
                 cands.append(("Resistance reject", R + 0.5 * step, S, R))
             # Breaks are allowed in a trend or a range. In a range the OI evidence must come from both sides:
@@ -247,6 +267,16 @@ class Engine:
                 if unwinding and (regime == "Downtrend" or taken_over):
                     cands.append(("Breakdown", broken_S + 0.5 * step,
                                   lv["S"] if S and S < broken_S else lv["S2"], broken_S))
+            if back_S:                                           # failed breakdown: support regained
+                k, low = back_S
+                p = self._oi_pct(now_oi, then_oi, f"PE:{int(k)}")
+                if p is not None and p >= OI_MOVE_PCT and rising:
+                    cands.insert(0, ("Reclaim", min(k - 0.5 * step, low - 0.25 * step), R, k))
+            if back_R:                                           # failed breakout: resistance lost again
+                k, high = back_R
+                c = self._oi_pct(now_oi, then_oi, f"CE:{int(k)}")
+                if c is not None and c >= OI_MOVE_PCT and falling:
+                    cands.insert(0, ("Failed breakout", max(k + 0.5 * step, high + 0.25 * step), S, k))
         if in_trade:
             return self._thesis(at, spot, regime, lv, then_oi, cands, stages)
         sides = {c[0] in BULL_SETUPS for c in cands}
@@ -260,7 +290,8 @@ class Engine:
 
         # ---- 5. hold for CONFIRM_MIN updates
         name = setup[0] if setup else None
-        self.setup_count = self.setup_count + 1 if name and name == self.setup else (1 if name else 0)
+        same_side = name and self.setup and (name in BULL_SETUPS) == (self.setup in BULL_SETUPS)
+        self.setup_count = self.setup_count + 1 if same_side else (1 if name else 0)
         self.setup = name
         if at.time() < START:
             stages.append(("wait", "Hold", f"opening range: no calls before {START:%H:%M}"))
@@ -273,14 +304,14 @@ class Engine:
             stages.append(("fail", "Hold", f"{name} blocked: trap detected on the "
                                            f"{'up' if blk['dir'] == 'up' else 'down'} side until {blk['until']:%H:%M}"))
             return {"verdict": "WAIT", "stages": stages, "spot": spot, "regime": regime, "levels": lv}
-        if name and against_flow(name in BULL_SETUPS, meta.get("flow_bias")):
-            stages.append(("fail", "Hold", f"{name} blocked: options flow is {meta['flow_bias'].lower()}"))
-            return {"verdict": "WAIT", "stages": stages, "spot": spot, "regime": regime, "levels": lv}
+        flow, flow_when = self.flow_bias(at, chain, spot, meta.get("flow_bias"))
+        against = bool(name) and against_flow(name in BULL_SETUPS, flow)
+        note = f" · flow {flow.lower()} ({flow_when}): needs buyers to override" if against else ""
         if not name or self.setup_count < CONFIRM_MIN:
-            stages.append(("wait", "Hold", f"{name} held {self.setup_count}/{CONFIRM_MIN}" if name
-                           else "waiting for a setup"))
+            stages.append(("wait", "Hold", (f"{name} held {self.setup_count}/{CONFIRM_MIN}" if name
+                                            else "waiting for a setup") + note))
             return {"verdict": "WAIT", "stages": stages, "spot": spot, "regime": regime, "levels": lv}
-        stages.append(("ok", "Hold", f"{name} held {self.setup_count}/{CONFIRM_MIN}"))
+        stages.append(("ok", "Hold", f"{name} held {self.setup_count}/{CONFIRM_MIN}" + note))
 
         # ---- the call: first in-the-money strike on the setup's side (never ATM or OTM)
         bull = name in BULL_SETUPS
@@ -289,8 +320,11 @@ class Engine:
         k = atm - step if bull else atm + step   # ITM call is below ATM, ITM put is above
         key = f"{typ}:{int(k)}"
         entry = float(ltp.get(key, np.nan))
-        if name in ("Support bounce", "Resistance reject"):
-            ok, why = self._buyers(at, bull, setup[3], k, step, strikes, spot)
+        if name in ("Support bounce", "Resistance reject") or against or name in ("Reclaim", "Failed breakout"):
+            full = name in ("Support bounce", "Resistance reject")
+            ok, why = self._buyers(at, bull, setup[3], k, step, strikes, spot, flow_only=not full)
+            if against:
+                why = (f"overrides the {flow.lower()} flow · " if ok else f"{flow.lower()} flow, not overridden · ") + why
             stages.append(("ok" if ok else "fail", "Buyers", why))
             if not ok:
                 return {"verdict": "WAIT", "stages": stages, "spot": spot, "regime": regime, "levels": lv}
@@ -439,8 +473,9 @@ class Engine:
         """Open a call from the surge detector, if no call is open, the time window allows it and it is
         not against a strong options flow."""
         at = at or dt.datetime.now(IST)
+        flow = self.flow_bias(at, chain, call["entry_spot"], flow_bias)[0]
         if (self.active or not (START <= at.time() < LAST_ENTRY) or np.isnan(call["entry_ltp"])
-                or against_flow(call["bull"], flow_bias)):
+                or against_flow(call["bull"], flow)):
             return False
         wall = call["target"]
         if wall is None:  # next OI wall in the move's direction
@@ -523,8 +558,9 @@ class Engine:
             pace = ((now["volume"] - old["volume"]) / mins) / (now["volume"] / day_mins)
         return p, o, book, pace
 
-    def _buyers(self, at, bull, level, k, step, strikes, spot):
-        """Buyer confirmation for a bounce (bull) or reject (bear). Returns (passed, explanation)."""
+    def _buyers(self, at, bull, level, k, step, strikes, spot, flow_only=False):
+        """Buyer confirmation for a bounce (bull) or reject (bear). Returns (passed, explanation).
+        flow_only: just the option-flow items (breaks, reclaims, and flow-filter overrides)."""
         tested, t_txt, ok_struct, s_txt = self._structure(at, bull, level, step)
         typ, other = ("CE", "PE") if bull else ("PE", "CE")
         atm = float(strikes[np.abs(strikes - spot).argmin()])
@@ -536,8 +572,9 @@ class Engine:
             nonlocal ok
             ok = ok and bool(flag)
             parts.append(f"{text} {'✓' if flag else '✗'}")
-        tick(tested, f"tested ({t_txt})")
-        tick(ok_struct, s_txt)
+        if not flow_only:
+            tick(tested, f"tested ({t_txt})")
+            tick(ok_struct, s_txt)
         if mine is None:
             tick(False, f"{typ} {int(k)}: collecting {BUYER_WINDOW_MIN} min of data")
         else:
@@ -552,6 +589,52 @@ class Engine:
             tick(p < 0 and o < 0, f"{other} {int(ok_k)} premium {p:+.1f}% OI {o:+.1f}% "
                                   f"({'put' if bull else 'call'} buyers leaving)")
         return ok, " · ".join(parts)
+
+    def _reclaims(self, at, spot, step):
+        """Breaks of remembered levels within BREAK_WATCH_MIN, and whether price is back across them.
+        Returns (support regained: (level, lowest price since the break)) and the mirror for resistance."""
+        seen = getattr(self, "seen_levels", {"S": {}, "R": {}})
+        br = getattr(self, "breaks", None)
+        if br is None:
+            br = self.breaks = {"S": {}, "R": {}}
+        for k in seen["S"]:
+            if spot < k - 0.2 * step:
+                t, ext = br["S"].get(k, (at, spot))
+                br["S"][k] = (t, min(ext, spot))
+        for k in seen["R"]:
+            if spot > k + 0.2 * step:
+                t, ext = br["R"].get(k, (at, spot))
+                br["R"][k] = (t, max(ext, spot))
+        for side in ("S", "R"):
+            for k in [k for k, (t, _) in br[side].items() if at - t > dt.timedelta(minutes=BREAK_WATCH_MIN)]:
+                del br[side][k]
+        up = [(k, ext) for k, (_, ext) in br["S"].items() if spot > k + 0.2 * step]
+        down = [(k, ext) for k, (_, ext) in br["R"].items() if spot < k - 0.2 * step]
+        return (max(up) if up else None), (min(down) if down else None)
+
+    def flow_bias(self, at, chain, spot, day_label):
+        """Options-flow bias label over the last FLOW_WINDOW_MIN and where it came from. Falls back to the
+        day's label until that much history exists."""
+        then, oi_then = self._opt_ago(at, FLOW_WINDOW_MIN), self._ago(at, FLOW_WINDOW_MIN)
+        opt = getattr(self, "opt_tape", None)
+        if then is None or oi_then is None or not opt or "ltp" not in then[1]:
+            return day_label, "since the open"
+        try:
+            from analytics import analyze, market_bias
+            df = chain.copy()
+            key = df["type"] + ":" + df["strike"].astype(int).astype(str)
+            old_ltp = key.map(then[1]["ltp"])
+            df["chg"] = df["ltp"] - old_ltp
+            df["pchg"] = 100 * df["chg"] / old_ltp.replace(0, np.nan)
+            df["oi_chg"] = df["oi"] - key.map(oi_then[2])
+            if "volume" in then[1]:
+                df["volume"] = (df["volume"] - key.map(then[1]["volume"])).clip(lower=0)
+            df = df.dropna(subset=["pchg", "oi_chg"])
+            label = market_bias(analyze(df, spot, FLOW_STRIKES, itm_only=True))[1]
+            self.flow_recent = label
+            return label, f"last {FLOW_WINDOW_MIN} min"
+        except Exception:
+            return day_label, "since the open"
 
     def _watch_levels(self, at, spot, step, lv):
         """Remember each support / resistance with the last time it was the level. Return the nearest one that

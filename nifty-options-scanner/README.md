@@ -86,10 +86,14 @@ The Final call is a confirmation engine. It gives a call only when every stage p
      In a Range, call writers must also be moving in at that strike.
    - *Reclaim* (any regime): a support that broke in the last 20 minutes is back under price, put writers are adding
      there again and price is rising (a failed breakdown) → **BUY CE**. *Failed breakout* is the mirror → **BUY PE**.
+   - *Trend up* (Uptrend): a slow climb with no bounce or break to trade: up 25+ pts over the last hour, higher
+     lows, in the top 20% of the day's range, put writers at support not unwinding and call writers at resistance
+     not adding → **BUY CE**. Stop under the last 30 minutes' low or half a step under support, whichever is
+     closer. If call writers at resistance are covering, the target looks past that wall. *Trend down* is the mirror → **BUY PE**.
    - A level is kept while price is less than 10 points through it, so a small dip doesn't move support away.
    - A broken support or resistance stays on watch for 20 minutes after it was last the level, so a break
      whose writers take a few minutes to leave is still caught (the Levels line shows *watching broken support …*).
-5. **Hold**: the same setup for 3 updates in a row. No calls before 9:30 or after 15:00, and none against a
+5. **Hold**: the same setup for 3 updates in a row. No calls before 9:30 or after 15:10, and none against a
    strong options flow: no PE call while the flow bias is Strongly bullish, no CE call while it is Strongly bearish.
    The flow for this filter is the last 30 minutes (since the open until 30 minutes of history exist), and a call
    against it is still taken if the Buyers check below passes for it.
@@ -104,6 +108,8 @@ the option target, the option stop, Nifty reaching the target or stop level, a t
 The option stop trails: to entry once the trade is up 0.5× the risk, +0.5× risk locked at 1×, then 1× risk behind
 the best price. A thesis watch closes the trade early if the reason for it breaks: price back across the setup's
 level for 2 updates, the regime turning against it, writers flipping at the level, or the opposite setup appearing.
+Writers count as flipped only when the side against the trade outweighs the side for it (for a CE: call OI change
+minus put OI change at the level of at least 2%), so calls +4% while puts +9% keeps the trade.
 Stop and target are delta-based: risk = Nifty points from entry to just beyond the setup's level (at least 25),
 move = points to the next OI wall (at most 3× the risk; the call is skipped below 1:2). Delta is worked out from
 the option's own price, then option target = entry + delta × move and option stop = entry − delta × risk.

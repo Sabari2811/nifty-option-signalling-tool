@@ -29,6 +29,11 @@ Setups:
                     writers adding there again, price rising: a failed breakdown                -> BUY CE
   Failed breakout   (any regime) mirror: a broken resistance is back above price, call writers adding
                     there again, price falling                                                   -> BUY PE
+  Trend up          (Uptrend) a slow climb: up at least TREND_STEP steps over TREND_MIN, higher lows (the last
+                    30 min's low above the 30 min before), in the top 20% of the day's range, put writers at
+                    support not unwinding and call writers at resistance not adding. Stop under the last 30 min's
+                    low or half a step under support, whichever is closer; the target ignores the resistance wall when its call writers are covering   -> BUY CE
+  Trend down        mirror in a Downtrend                                                             -> BUY PE
   Broken levels stay on watch for BREAK_WATCH_MIN after they were last the support / resistance, so a break
   whose writers take a few minutes to leave is still caught after the level display moves to the next wall.
   A level is kept while price is less than 0.2 step through it, so a small dip doesn't move support away.
@@ -49,7 +54,8 @@ Trailing stop: at +TRAIL_BE_R x the risk the option stop moves to entry; at +1R 
 it trails 1R behind the best option price.
 Thesis watch (every update while in a trade): exit early if the reason for the trade breaks: price back across
 the setup's level for 2 updates, the regime turns against the trade, writers flip at the level, or the opposite
-setup appears. It only exits; a new trade still has to pass all five stages.
+setup appears. Writers flip only when the side against the trade outweighs the side for it by OI_MOVE_PCT
+(for a CE: call OI % change minus put OI % change at the level), so calls +4% with puts +9% is not a flip. It only exits; a new trade still has to pass all five stages.
 """
 from __future__ import annotations
 
@@ -68,7 +74,7 @@ RECENT_MIN = 10           # window for slope and OI change at levels
 CONFIRM_MIN = 3           # updates the setup must hold before the call
 OI_MOVE_PCT = 2.0         # OI change at a level counts as adding/covering beyond this % in RECENT_MIN
 START = dt.time(9, 30)    # opening range first
-LAST_ENTRY = dt.time(15, 0)
+LAST_ENTRY = dt.time(15, 10)  # no new calls from here; open calls still square off at SQUARE_OFF
 SQUARE_OFF = dt.time(15, 20)
 TARGET_RR = 3.0           # target at most this many times the risk away (1:3)
 MIN_RR = 2.0              # skip a call whose next OI wall gives less than 1:2
@@ -89,8 +95,11 @@ MARKET_OPEN = dt.time(9, 15)
 BREAK_WATCH_MIN = 20      # a support / resistance stays on watch for a break this long after it was last the level
 MIN_GAP_SEC = 30          # several dashboards sharing one engine: ignore updates closer together than this
 
-BULL_SETUPS = {"Support bounce", "Breakout", "Reclaim"}
+BULL_SETUPS = {"Support bounce", "Breakout", "Reclaim", "Trend up"}
 FLOW_WINDOW_MIN = 30      # options-flow bias for the filter: changes over this many minutes
+TREND_MIN = 60            # trend continuation: the move is measured over this many minutes
+TREND_STEP = 0.5          # ...and must be at least this many strike steps (25 pts on Nifty)
+TREND_POS = 0.8           # ...with price in the top (bottom) 20% of the day's range
 FLOW_STRIKES = 7          # ...over the 7 ITM calls and 7 ITM puts, as the dashboard
 
 
@@ -277,6 +286,9 @@ class Engine:
                 c = self._oi_pct(now_oi, then_oi, f"CE:{int(k)}")
                 if c is not None and c >= OI_MOVE_PCT and falling:
                     cands.insert(0, ("Failed breakout", max(k + 0.5 * step, high + 0.25 * step), S, k))
+            trend = self._trend(at, spot, step, regime, pos, S, R, put_S, call_R)
+            if trend:
+                cands.append(trend)
         if in_trade:
             return self._thesis(at, spot, regime, lv, then_oi, cands, stages)
         sides = {c[0] in BULL_SETUPS for c in cands}
@@ -442,9 +454,10 @@ class Engine:
             now_oi = self.tape[-1][2]
             c = self._oi_pct(now_oi, then_oi, f"CE:{int(L)}")
             p = self._oi_pct(now_oi, then_oi, f"PE:{int(L)}")
-            if bull and ((c or 0) >= OI_MOVE_PCT or (p or 0) <= -OI_MOVE_PCT):
+            # net pressure: writers against the trade must outweigh writers for it, not just add a little
+            if bull and (c or 0) - (p or 0) >= OI_MOVE_PCT:
                 broken.append(f"writers flipped at {L:,.0f} (calls {c or 0:+.1f}%, puts {p or 0:+.1f}%)")
-            if not bull and ((p or 0) >= OI_MOVE_PCT or (c or 0) <= -OI_MOVE_PCT):
+            if not bull and (p or 0) - (c or 0) >= OI_MOVE_PCT:
                 broken.append(f"writers flipped at {L:,.0f} (puts {p or 0:+.1f}%, calls {c or 0:+.1f}%)")
         opp = [c[0] for c in cands if (c[0] in BULL_SETUPS) != bull]
         if opp:
@@ -635,6 +648,33 @@ class Engine:
             return label, f"last {FLOW_WINDOW_MIN} min"
         except Exception:
             return day_label, "since the open"
+
+    def _trend(self, at, spot, step, regime, pos, S, R, put_S, call_R):
+        """Trend continuation: a slow, steady move with no bounce or break to trigger the other setups.
+        Returns a candidate (name, stop level, wall, level) or None."""
+        if regime not in ("Uptrend", "Downtrend"):
+            return None
+        bull = regime == "Uptrend"
+        then = self._ago(at, TREND_MIN)
+        if not then:
+            return None
+        sign = 1 if bull else -1
+        if sign * (spot - then[1]) < TREND_STEP * step or (pos < TREND_POS if bull else pos > 1 - TREND_POS):
+            return None
+        half = TREND_MIN / 2
+        recent = [s for t, s, _ in self.tape if at - t <= dt.timedelta(minutes=half)]
+        before = [s for t, s, _ in self.tape if dt.timedelta(minutes=half) < at - t <= dt.timedelta(minutes=TREND_MIN)]
+        if len(recent) < 3 or len(before) < 3:
+            return None
+        if bull:   # higher lows, support held by put writers, resistance not being defended harder
+            if not (min(recent) > min(before) and (put_S or 0) > -OI_MOVE_PCT and (call_R or 0) < OI_MOVE_PCT):
+                return None
+            wall = None if (call_R or 0) <= -OI_MOVE_PCT else R
+            return ("Trend up", max(min(recent) - 0.25 * step, S - 0.5 * step), wall, S)   # the tighter stop
+        if not (max(recent) < max(before) and (call_R or 0) > -OI_MOVE_PCT and (put_S or 0) < OI_MOVE_PCT):
+            return None
+        wall = None if (put_S or 0) <= -OI_MOVE_PCT else S
+        return ("Trend down", min(max(recent) + 0.25 * step, R + 0.5 * step), wall, R)
 
     def _watch_levels(self, at, spot, step, lv):
         """Remember each support / resistance with the last time it was the level. Return the nearest one that
